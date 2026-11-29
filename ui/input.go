@@ -352,6 +352,9 @@ func (v *view) input(ev fego.Event) {
 	case fego.Text, fego.TextEdit, fego.TextSelection:
 		e := v.focused
 		if e != nil && v.available(e) && (e.kind == kInput || e.kind == kEditor) && len(ev.Text) <= 4<<20 {
+			if e.readOnly && ev.Kind != fego.TextSelection {
+				return
+			}
 			if ev.Kind != fego.Text {
 				n := utf8.RuneCountInString(e.text)
 				e.own().anchor = min(n, max(0, ev.Start))
@@ -432,12 +435,12 @@ func (e *Element) rowPixels(row int, scale float32) image.Rectangle {
 }
 
 func scrollbar(e *Element) (track, thumb Rect) {
-	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && e.rowCount() == 0 {
+	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && !(e.multiline && e.readOnly) && e.rowCount() == 0 {
 		return
 	}
 	header := e.headerHeight()
 	track = Rect{e.rect.X + e.rect.W - 9, e.rect.Y + header, 9, max(0, e.rect.H-header)}
-	if e.kind == kEditor {
+	if e.kind == kEditor || e.multiline && e.readOnly {
 		track.Y += 4
 		track.H = max(0, track.H-8)
 	}
@@ -912,6 +915,10 @@ func (v *view) updateCaret() {
 		x, y = v.caretPosition(e, inner)
 	}
 	r := v.inputCaretRect(e, x, y)
+	if e.readOnly {
+		v.host.TextInput(false, image.Rectangle{})
+		return
+	}
 	v.host.TextInput(true, r.pixels(v.scale))
 	if h, ok := v.host.(interface {
 		SetTextInputState(string, int, int, bool, bool)
@@ -947,7 +954,7 @@ func (e *Element) remember(start, end, inserted int) {
 }
 
 func (v *view) replaceSelection(e *Element, text string) {
-	if len(text) > 4<<20 || v.editCarets(e, text, "") || (text == "" && e.cursor == e.anchor) {
+	if e.readOnly || len(text) > 4<<20 || v.editCarets(e, text, "") || (text == "" && e.cursor == e.anchor) {
 		return
 	}
 	a, b := min(e.cursor, e.anchor), max(e.cursor, e.anchor)
@@ -1016,6 +1023,18 @@ func (v *view) edited(e *Element, previousText string) {
 	}
 }
 func (v *view) editKey(e *Element, ev fego.Event) {
+	if e.readOnly {
+		if ev.Control || ev.Super {
+			switch strings.ToLower(ev.Key) {
+			case "x", "v", "z":
+				return
+			}
+		}
+		switch ev.Key {
+		case "Backspace", "Delete", "Enter":
+			return
+		}
+	}
 	if e.kind == kEditor && v.sourceKey(e, ev) {
 		return
 	}

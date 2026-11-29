@@ -239,7 +239,7 @@ func (v *view) accessAction(ev fego.Event) {
 	case "setValue":
 		switch e.kind {
 		case kInput, kEditor:
-			if len(ev.Text) > 4<<20 || utf8.RuneCountInString(ev.Text) > 1<<20 {
+			if e.readOnly || len(ev.Text) > 4<<20 || utf8.RuneCountInString(ev.Text) > 1<<20 {
 				return
 			}
 			value := ev.Text

@@ -18,6 +18,8 @@ func (v *view) measure(e *Element) (w, h float32) {
 			}
 			cw, ch := v.measure(c)
 			switch s.dir {
+			case stacked:
+				w, h = max(w, cw), max(h, ch)
 			case horizontal:
 				w += cw
 				h = max(h, ch)
@@ -30,7 +32,7 @@ func (v *view) measure(e *Element) (w, h float32) {
 			}
 			visible++
 		}
-		if visible > 0 {
+		if visible > 0 && s.dir != stacked {
 			switch s.dir {
 			case horizontal:
 				w += float32(visible-1) * s.gap
@@ -184,6 +186,38 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		e.scroll = max(0, min(e.scroll, e.contentH-inner.H))
 		child.layoutY = -e.scroll
 		v.layout(child, Rect{inner.X, inner.Y + child.layoutY, inner.W, e.contentH}, clip.intersect(inner))
+		return
+	}
+	if s.dir == stacked {
+		for _, c := range e.children {
+			if c.hidden {
+				c.rect = Rect{}
+				continue
+			}
+			w, h := inner.W, inner.H
+			if !c.style.fillW || !c.style.fillH {
+				cw, ch := v.measure(c)
+				if !c.style.fillW {
+					w = min(cw, w)
+				}
+				if !c.style.fillH {
+					h = min(ch, h)
+				}
+			}
+			x := inner.X
+			if s.align == End {
+				x += inner.W - w
+			} else if s.align == Center {
+				x += (inner.W - w) / 2
+			}
+			c.layoutY = 0
+			if s.justify == End {
+				c.layoutY = inner.H - h
+			} else if s.justify == Center {
+				c.layoutY = (inner.H - h) / 2
+			}
+			v.layout(c, Rect{x, inner.Y + c.layoutY, w, h}, clip.intersect(inner))
+		}
 		return
 	}
 	if s.dir == grid {

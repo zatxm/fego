@@ -112,6 +112,28 @@ func (l *VirtualListView) Refresh() *VirtualListView {
 	return l
 }
 
+// RefreshFrom invalidates changed rows from first to the end while preserving
+// mounted controls, focus and measurements in the unchanged prefix.
+func (l *VirtualListView) RefreshFrom(first int) {
+	if first <= 0 {
+		l.Refresh()
+		return
+	}
+	for index, row := range l.rows {
+		if index >= first {
+			l.detach(row)
+			delete(l.rows, index)
+		}
+	}
+	l.children = slices.DeleteFunc(l.children, func(row *Element) bool { return int(row.rowIndex) >= first })
+	for index := range l.heights {
+		if index >= first {
+			l.setHeightDelta(index, 0)
+		}
+	}
+	l.touch(true)
+}
+
 func (l *VirtualListView) OnSelection(fn func(keys []int)) *VirtualListView {
 	l.onSelection = fn
 	return l

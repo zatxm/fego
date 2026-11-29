@@ -631,9 +631,14 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			}
 			i++
 		}
-		if v.focused == e {
+		if v.focused == e && !e.readOnly {
 			x, y := v.caretPosition(e, inner)
 			p.Rect(v.inputCaretRect(e, x, y), t.Accent)
+		}
+		if e.multiline && e.readOnly && e.maxScroll() > 0 {
+			p.clip = fieldClip
+			_, thumb := scrollbar(e)
+			p.RoundRect(Rect{thumb.X + 3, thumb.Y, 3, thumb.H}, 2, mix(t.Border, t.Muted, .3))
 		}
 	case kCheck, kRadio, kSwitch:
 		cx, cy := r.X+8, r.Y+r.H/2

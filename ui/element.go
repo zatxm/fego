@@ -115,6 +115,7 @@ const (
 	vertical direction = iota
 	horizontal
 	grid
+	stacked
 )
 
 type style struct {
@@ -155,15 +156,15 @@ type Element struct {
 
 // widget holds state used by controls but not by plain boxes and labels.
 type widget struct {
-	editor                                    *editorState
-	placeholder, floatingLabel                string
-	checked, multiline, password, currentPage bool
-	pagination                                pageControl
-	value, minimum, maximum                   float64
-	selected                                  int
-	options                                   []string
-	count                                     int
-	rowText                                   func(int) string
+	editor                                              *editorState
+	placeholder, floatingLabel                          string
+	checked, multiline, password, currentPage, readOnly bool
+	pagination                                          pageControl
+	value, minimum, maximum                             float64
+	selected                                            int
+	options                                             []string
+	count                                               int
+	rowText                                             func(int) string
 	*tableState
 	*treeState
 	spans          []Span
@@ -225,6 +226,16 @@ func Row(children ...*Element) *Element {
 	e := Box(children...).Gap(10)
 	e.style.dir = horizontal
 	e.style.align = Center
+	return e
+}
+
+// Stack lays out children in the same space, painting later children on top.
+// FillWidth and FillHeight stretch each child. AlignItems aligns horizontally
+// and Justify aligns vertically when a child has a smaller natural size.
+func Stack(children ...*Element) *Element {
+	e := Box(children...)
+	e.style.dir = stacked
+	e.style.align = Start
 	return e
 }
 func Grid(columns int, children ...*Element) *Element {
@@ -797,6 +808,19 @@ func (e *Element) Hidden(hidden bool) *Element {
 	return e
 }
 func (e *Element) Placeholder(s string) *Element { e.own().placeholder = s; e.touch(false); return e }
+
+// ReadOnly keeps a text field selectable and copyable while preventing user edits.
+func (e *Element) ReadOnly(on bool) *Element {
+	e.own().readOnly = on
+	e.touch(false)
+	return e
+}
+
+// ContainsFocus reports whether this element or its descendants have keyboard focus.
+func (e *Element) ContainsFocus() bool {
+	return e.view != nil && within(e.view.focused, e)
+}
+
 func (e *Element) Password(secret bool) *Element { e.own().password = secret; e.touch(false); return e }
 func (e *Element) Label(s string) *Element       { e.label = s; e.touch(false); return e }
 

@@ -584,3 +584,53 @@ func TestEditorGutterCornersAndScrollbar(t *testing.T) {
 		t.Fatal("scrollbar did not reach end without moving caret", e.scroll, e.cursor)
 	}
 }
+
+func TestReadOnlyLayerSelection(t *testing.T) {
+	base := Box().Fill()
+	field := TextArea("标题\nnotes").ReadOnly(true).Width(160).FillHeight()
+	root := Stack(base, field).AlignItems(End)
+	v := NewTester(root, 400, 200)
+	defer v.Close()
+	if base.Bounds().W != 400 || field.Bounds().X != 240 {
+		t.Fatal(base.Bounds(), field.Bounds())
+	}
+	v.Click(255, 18)
+	v.Key("a", false, true)
+	v.Key("c", false, true)
+	if !root.ContainsFocus() || v.Clipboard() != field.Text() {
+		t.Fatal("selection copy", v.Clipboard())
+	}
+	v.Send(fego.Event{Kind: fego.Text, Text: "x"})
+	v.Send(fego.Event{Kind: fego.TextEdit, Start: 0, End: 2, Text: "x"})
+	v.Key("Backspace", false, false)
+	v.Key("x", false, true)
+	v.Key("v", false, true)
+	v.Send(fego.Event{Kind: fego.AccessAction, AccessID: field.id, Action: "setValue", Text: "overwrite"})
+	if field.Text() != "标题\nnotes" {
+		t.Fatal("read-only text changed", field.Text())
+	}
+	field.Hidden(true)
+	v.Snapshot()
+	if base.Bounds().W != 400 {
+		t.Fatal(base.Bounds())
+	}
+}
+
+func TestVirtualListRefreshTailKeepsSearchFocus(t *testing.T) {
+	list := VirtualList(VirtualListOptions{Count: 8}, func(i int) *Element {
+		if i == 0 {
+			return TextInput("search")
+		}
+		return Text(fmt.Sprint(i))
+	})
+	v := NewTester(list.Element, 300, 300)
+	defer v.Close()
+	v.Click(40, 12)
+	old := list.view.focused
+	list.SetCount(2, false)
+	list.RefreshFrom(1)
+	v.Snapshot()
+	if old == nil || old.kind != kInput || list.view.focused != old || !list.ContainsFocus() {
+		t.Fatal("lost search field")
+	}
+}
