@@ -558,3 +558,29 @@ func TestTextOnSolidFillMatchesBlending(t *testing.T) {
 		}
 	}
 }
+
+func TestEditorGutterCornersAndScrollbar(t *testing.T) {
+	e := CodeEditor(strings.Repeat("line\n", 100)).Radius(12).Fill()
+	v := NewTester(Column(e), 320, 200)
+	defer v.Close()
+	img := v.Snapshot()
+	raised := e.view.theme.Raised
+	for _, y := range []int{1, 198} {
+		p := img.RGBAAt(1, y)
+		if p.R == raised.R && p.G == raised.G && p.B == raised.B {
+			t.Fatal("gutter covers rounded corner", y)
+		}
+	}
+	track, thumb := scrollbar(e)
+	caret := e.cursor
+	x, y := thumb.X+4, thumb.Y+thumb.H/2
+	if img.RGBAAt(int(x), int(y)) == img.RGBAAt(int(x), int(track.Y+track.H/2)) {
+		t.Fatal("missing visible scrollbar thumb")
+	}
+	v.Send(fego.Event{Kind: fego.PointerDown, X: x, Y: y, Button: 1})
+	v.Send(fego.Event{Kind: fego.PointerMove, X: x, Y: track.Y + track.H})
+	v.Send(fego.Event{Kind: fego.PointerUp, X: x, Y: track.Y + track.H, Button: 1})
+	if e.scroll != e.maxScroll() || e.cursor != caret {
+		t.Fatal("scrollbar did not reach end without moving caret", e.scroll, e.cursor)
+	}
+}

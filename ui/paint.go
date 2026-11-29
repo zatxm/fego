@@ -596,8 +596,15 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		}
 		inner := v.inputInner(e)
 		if e.kind == kEditor {
-			p.Rect(Rect{r.X + 1, r.Y + 1, 48, r.H - 2}, t.Raised)
+			clip := p.clip
+			p.clip = clip.Intersect(Rect{r.X + 1, r.Y + 1, 48, r.H - 2}.pixels(v.scale))
+			p.RoundRect(Rect{r.X + 1, r.Y + 1, r.W - 2, r.H - 2}, max(0, s.radius-1), t.Raised)
+			p.clip = clip
 			v.paintSource(p, e, inner, font, fg)
+			if e.maxScroll() > 0 {
+				_, thumb := scrollbar(e)
+				p.RoundRect(Rect{thumb.X + 3, thumb.Y, 3, thumb.H}, 2, mix(t.Border, t.Muted, .3))
+			}
 			break
 		}
 		p.clip = p.clip.Intersect(inner.pixels(v.scale))

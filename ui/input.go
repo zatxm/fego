@@ -432,11 +432,15 @@ func (e *Element) rowPixels(row int, scale float32) image.Rectangle {
 }
 
 func scrollbar(e *Element) (track, thumb Rect) {
-	if !e.scrollable && e.kind != kVirtualList && e.rowCount() == 0 {
+	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && e.rowCount() == 0 {
 		return
 	}
 	header := e.headerHeight()
 	track = Rect{e.rect.X + e.rect.W - 9, e.rect.Y + header, 9, max(0, e.rect.H-header)}
+	if e.kind == kEditor {
+		track.Y += 4
+		track.H = max(0, track.H-8)
+	}
 	content := track.H + e.maxScroll()
 	height := min(track.H, max(24, track.H*track.H/max(1, content)))
 	y := track.Y + (track.H-height)*e.scroll/max(1, e.maxScroll())
