@@ -32,6 +32,21 @@ func (p *popup) row(i int) Rect {
 	return Rect{p.rect.X + 4, p.rect.Y + 4 + float32(i-p.first)*popupRowHeight, p.rect.W - 8, popupRowHeight}
 }
 
+func (p *popup) indexAt(x, y float32) int {
+	i := p.first + int((y-p.rect.Y-4)/popupRowHeight)
+	if i >= p.first && i < min(p.count(), p.first+p.rows()) && p.row(i).contains(x, y) {
+		return i
+	}
+	return -1
+}
+
+func (p *popup) cursorAt(x, y float32) string {
+	if i := p.indexAt(x, y); i >= 0 && !p.item(i).Disabled {
+		return "pointer"
+	}
+	return "default"
+}
+
 func (v *view) openPopup(owner *Element, menu []MenuEntry) {
 	v.closePopover()
 	v.closePopup()
@@ -70,6 +85,7 @@ func (v *view) placePopup(p *popup) {
 }
 
 func (v *view) damagePopup(p *popup) {
+	v.cursorDirty = true
 	v.accessDirty = true
 	v.scrolling = nil
 	v.damage(p.rect.pixels(v.scale).Inset(-int(8*v.scale + 1)))
@@ -162,8 +178,10 @@ func (v *view) popupInput(ev fego.Event, x, y float32) bool {
 			v.closePopup()
 		}
 	case fego.PointerMove, fego.PointerUp:
-		i := p.first + int((y-p.rect.Y-4)/popupRowHeight)
-		if i >= p.first && i < p.count() && p.row(i).contains(x, y) {
+		if ev.Kind == fego.PointerMove {
+			v.setPointerCursor(p.cursorAt(x, y))
+		}
+		if i := p.indexAt(x, y); i >= 0 {
 			if ev.Kind == fego.PointerUp {
 				v.choosePopup(i)
 			} else {

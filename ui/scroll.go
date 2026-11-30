@@ -15,16 +15,15 @@ type pixelScroll struct {
 }
 
 func (v *view) scrollRows(e *Element, next float32) {
-	if e.kind == kVirtualList {
-		if e.scroll != next {
-			e.scroll = next
-			e.virtual.layout(v, e.innerRect(), e.clip, v.needsLayout)
-			v.invalidate(e, false)
-		}
-		return
-	}
 	old := e.scroll
 	if old == next {
+		return
+	}
+	v.cursorDirty = true
+	if e.kind == kVirtualList {
+		e.scroll = next
+		e.virtual.layout(v, e.innerRect(), e.clip, v.needsLayout)
+		v.invalidate(e, false)
 		return
 	}
 	previous := v.scrolling

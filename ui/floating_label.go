@@ -60,8 +60,17 @@ func floatingFrame(r Rect) Rect {
 	return Rect{r.X, r.Y + inset, r.W, r.H - inset}
 }
 
+// PersistentPlaceholder keeps the hint visible in an empty floating-label input even without focus.
+func (e *Element) PersistentPlaceholder(show bool) *Element {
+	if e.persistentPlaceholder != show {
+		e.own().persistentPlaceholder = show
+		e.touch(false)
+	}
+	return e
+}
+
 func (v *view) showsFieldHint(e *Element) bool {
-	return v.focused == e && e.kind == kInput && e.floatingLabel != "" && e.placeholder != ""
+	return (v.focused == e || e.persistentPlaceholder) && e.kind == kInput && e.floatingLabel != "" && e.placeholder != ""
 }
 
 func (e *Element) emptyFieldText() string {

@@ -125,6 +125,9 @@ type view struct {
 	scrollDrag              *Element
 	scrollGrab              float32
 	pointerX, pointerY      float32
+	pointerCursor           string
+	pointerKnown            bool
+	cursorDirty             bool
 	popup                   *popup
 	popupState              popup
 	popover                 popover
@@ -283,8 +286,14 @@ func (v *view) frame(force bool) {
 		}
 		v.dirty = append(v.dirty[:0], v.size)
 		v.needsLayout = false
+		v.cursorDirty = true
 	} else if v.popover.layout {
 		v.layoutPopover()
+		v.cursorDirty = true
+	}
+	if v.cursorDirty {
+		v.cursorDirty = false
+		v.refreshPointerCursor()
 	}
 	if force && v.region != nil {
 		// A retained window asks to paint only after it lost pixels.
@@ -543,6 +552,7 @@ func (d *Document) CloseDialog() {
 	v.forget(v.dialog)
 	v.dialog.attach(nil)
 	v.dialog = nil
+	v.cursorDirty = true
 	v.dialogLines = nil
 	v.drawerDragging = false
 	v.focused = nil

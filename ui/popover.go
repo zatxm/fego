@@ -24,6 +24,7 @@ func (v *view) closePopover() {
 	if p.content == nil {
 		return
 	}
+	v.cursorDirty = true
 	v.popover = popover{}
 	v.forget(p.content)
 	v.invalidate(p.content, false)

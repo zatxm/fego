@@ -32,7 +32,7 @@ func (v *view) forget(subtree *Element) {
 	if inside(v.hover) {
 		v.hover = nil
 		v.hoveredRow = -1
-		v.host.SetCursor("default")
+		v.cursorDirty = true
 	}
 	if inside(v.tip.target) {
 		v.dismissTip()
@@ -51,16 +51,26 @@ func (e *Element) interactive() bool {
 	case kButton, kInput, kEditor, kCheck, kRadio, kSwitch, kSlider, kSelect, kList, kTable, kTree, kVirtualList:
 		return true
 	case kVirtualRow:
-		return e.parent != nil && !e.parent.virtual.header(int(e.rowIndex))
+		return e.parent != nil && e.parent.virtual.selectable(int(e.rowIndex))
 	}
 	return e.onClick != nil || e.onLink != nil || e.onPoint != nil
 }
 func hit(e *Element, x, y float32) *Element {
-	if e.hidden || e.disabled || !e.clip.contains(x, y) {
+	if target := pointerTarget(e, x, y); target != nil && !target.disabled {
+		return target
+	}
+	return nil
+}
+
+func pointerTarget(e *Element, x, y float32) *Element {
+	if e.hidden || !e.clip.contains(x, y) {
 		return nil
 	}
+	if e.disabled && e.rect.contains(x, y) {
+		return e // A disabled child blocks its clickable parent at this position.
+	}
 	for i := len(e.children) - 1; i >= 0; i-- {
-		if c := hit(e.children[i], x, y); c != nil {
+		if c := pointerTarget(e.children[i], x, y); c != nil {
 			return c
 		}
 	}
@@ -88,6 +98,46 @@ func scrollHit(e *Element, x, y float32) *Element {
 	}
 	return nil
 }
+func elementCursor(e *Element) string {
+	if e == nil || e.kind == kVirtualList && e.onClick == nil {
+		return "default"
+	}
+	if e.kind == kInput || e.kind == kEditor {
+		return "text"
+	}
+	return "pointer"
+}
+
+func (v *view) setPointerCursor(name string) {
+	if name != v.pointerCursor {
+		v.host.SetCursor(name)
+		v.pointerCursor = name
+	}
+}
+
+// Recheck the saved pointer after a control, menu or its geometry changes in place.
+func (v *view) refreshPointerCursor() {
+	if !v.pointerKnown {
+		return
+	}
+	x, y := v.pointerX, v.pointerY
+	if p := v.popup; p != nil {
+		v.setPointerCursor(p.cursorAt(x, y))
+		return
+	}
+	root := v.root
+	if v.dialog != nil {
+		root = v.dialog
+	}
+	root = v.popoverRoot(root, fego.Event{Kind: fego.PointerMove}, x, y)
+	if v.dialog == nil {
+		if action := v.toastButton(); action != nil && action.clip.contains(x, y) {
+			root = action
+		}
+	}
+	v.setPointerCursor(elementCursor(hit(root, x, y)))
+}
+
 func (v *view) input(ev fego.Event) {
 	scale := v.scale
 	if scale <= 0 {
@@ -99,7 +149,7 @@ func (v *view) input(ev fego.Event) {
 		root = v.dialog
 	}
 	if ev.Kind == fego.PointerMove || ev.Kind == fego.PointerDown || ev.Kind == fego.PointerUp {
-		v.pointerX, v.pointerY = x, y
+		v.pointerX, v.pointerY, v.pointerKnown = x, y, true
 	}
 	switch ev.Kind {
 	case fego.PointerDown, fego.Scroll, fego.KeyDown:
@@ -146,16 +196,8 @@ func (v *view) input(ev fego.Event) {
 			if e != nil {
 				v.repaint(e, false)
 			}
-			cursor := "default"
-			if e != nil {
-				if e.kind == kInput || e.kind == kEditor {
-					cursor = "text"
-				} else {
-					cursor = "pointer"
-				}
-			}
-			v.host.SetCursor(cursor)
 		}
+		v.setPointerCursor(elementCursor(e))
 		if e != nil {
 			if e.onHover != nil {
 				e.onHover(x-e.rect.X, y-e.rect.Y)

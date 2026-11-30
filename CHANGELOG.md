@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 修复弹出菜单、虚拟列表空白处和控件重建后的鼠标指针。虚拟列表可通过Selectable指定可选择的行，浮动标签输入框可用PersistentPlaceholder持续显示提示。
+
 - 新增Document.MonospaceFont，应用可以为画布指定等宽字体和粗体，复用字体回退与字形缓存。
 - 统一输入框在高 DPI 下的文字、光标、选区及输入法坐标。密码文本区的遮罩保留换行。
 - 浏览器 WASM 支持 Canvas 2D、键鼠与触控、输入法和 ARIA 控件语义。

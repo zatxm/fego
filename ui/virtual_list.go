@@ -25,6 +25,9 @@ type VirtualListOptions struct {
 	Key func(index int) int
 	// Name provides the accessible row label and keyboard type-ahead text.
 	Name func(index int) string
+	// Selectable limits row selection to actionable items. Child controls remain interactive.
+	// Nil allows all non-header rows.
+	Selectable func(index int) bool
 	// Headers contains the sorted indices of section headers.
 	Headers     []int
 	MultiSelect bool
@@ -88,6 +91,10 @@ func (l *VirtualListView) key(i int) int {
 		return l.options.Key(i)
 	}
 	return i
+}
+
+func (l *VirtualListView) selectable(i int) bool {
+	return i >= 0 && i < l.options.Count && !l.header(i) && (l.options.Selectable == nil || l.options.Selectable(i))
 }
 
 func (l *VirtualListView) header(i int) bool {
@@ -438,7 +445,7 @@ func (l *VirtualListView) click(index int, ev fego.Event) {
 	if key == l.lastClickKey && now.Sub(l.lastClick) <= 400*time.Millisecond {
 		l.lastClick = time.Time{}
 		// Selection callbacks may remove or reorder the row.
-		if index < l.options.Count && key == l.key(index) {
+		if l.selectable(index) && key == l.key(index) {
 			l.onSubmit(index)
 		}
 	} else {
@@ -447,7 +454,7 @@ func (l *VirtualListView) click(index int, ev fego.Event) {
 }
 
 func (l *VirtualListView) choose(i int, extend, toggle bool) {
-	if i < 0 || i >= l.options.Count || l.header(i) {
+	if !l.selectable(i) {
 		return
 	}
 	key := l.key(i)
@@ -461,7 +468,7 @@ func (l *VirtualListView) choose(i int, extend, toggle bool) {
 			l.chosen = make(map[int]struct{})
 		}
 		for j := first; j <= last; j++ {
-			if !l.header(j) {
+			if l.selectable(j) {
 				l.chosen[l.key(j)] = struct{}{}
 			}
 		}
@@ -490,7 +497,7 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 	i, direction := l.lead, 1
 	switch ev.Key {
 	case "Enter":
-		if i >= 0 && i < l.options.Count && l.onSubmit != nil {
+		if l.selectable(i) && l.onSubmit != nil {
 			l.onSubmit(i)
 		}
 		return
@@ -527,7 +534,7 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 		if (ev.Key == "a" || ev.Key == "A") && l.options.MultiSelect && (ev.Control || ev.Super) {
 			l.chosen = make(map[int]struct{})
 			for j := range l.options.Count {
-				if !l.header(j) {
+				if l.selectable(j) {
 					l.chosen[l.key(j)] = struct{}{}
 				}
 			}
@@ -541,7 +548,7 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 			prefix := strings.ToLower(ev.Key)
 			for distance := 1; distance <= l.options.Count; distance++ {
 				row := (max(-1, i) + distance) % l.options.Count
-				if !l.header(row) && strings.HasPrefix(strings.ToLower(l.options.Name(row)), prefix) {
+				if l.selectable(row) && strings.HasPrefix(strings.ToLower(l.options.Name(row)), prefix) {
 					l.choose(row, false, false)
 					l.ScrollIntoView(row)
 					break
@@ -551,7 +558,7 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 		return
 	}
 	i = max(0, min(l.options.Count-1, i))
-	for i >= 0 && i < l.options.Count && l.header(i) {
+	for i >= 0 && i < l.options.Count && !l.selectable(i) {
 		i += direction
 	}
 	l.choose(i, ev.Shift, ev.Control || ev.Super)
@@ -559,14 +566,14 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 }
 
 func (l *VirtualListView) drop(source, before int) {
-	if l.options.Reorder == nil || l.header(source) || before == source || before == source+1 {
+	if l.options.Reorder == nil || !l.selectable(source) || before == source || before == source+1 {
 		return
 	}
 	rows := []int{source}
 	if _, selected := l.chosen[l.key(source)]; selected && len(l.chosen) > 1 {
 		rows = rows[:0]
 		for i := range l.options.Count {
-			if _, ok := l.chosen[l.key(i)]; ok && !l.header(i) {
+			if _, ok := l.chosen[l.key(i)]; ok && l.selectable(i) {
 				rows = append(rows, i)
 			}
 		}

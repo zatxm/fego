@@ -159,6 +159,7 @@ type widget struct {
 	editor                                              *editorState
 	placeholder, floatingLabel                          string
 	checked, multiline, password, currentPage, readOnly bool
+	persistentPlaceholder                               bool
 	pagination                                          pageControl
 	value, minimum, maximum                             float64
 	selected                                            int
@@ -789,6 +790,9 @@ func (e *Element) Center() *Element {
 func (e *Element) Clip() *Element { e.style.clip = true; e.touch(false); return e }
 func (e *Element) Disabled(disabled bool) *Element {
 	if e.disabled != disabled {
+		if e.view != nil {
+			e.view.cursorDirty = true
+		}
 		if disabled && e.view != nil {
 			e.view.forget(e)
 		}
