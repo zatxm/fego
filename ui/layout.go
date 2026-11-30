@@ -150,6 +150,9 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		e.rect = Rect{}
 		return
 	}
+	if e.wrap != nil {
+		v.reflowLabel(e, r.W)
+	}
 	s := &e.style
 	inner := e.innerRect()
 	if e.kind == kVirtualList {

@@ -109,6 +109,16 @@ func (s *Segments) SetSelected(index int) *Segments {
 
 func (s *Segments) OnSelect(fn func(int)) *Segments { s.own().onSelect = fn; return s }
 
+// Width fits the whole segment bar to w and gives each option an equal share.
+func (s *Segments) Width(w float32) *Element {
+	s.Element.Width(w)
+	s.children[0].Grow(1)
+	for _, button := range s.buttons {
+		button.Grow(1)
+	}
+	return s.Element
+}
+
 func wireButtonNavigation(buttons []*Element) {
 	for i, button := range buttons {
 		button.own().onNavigate = func(key string) {

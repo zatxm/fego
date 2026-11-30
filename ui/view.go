@@ -119,6 +119,7 @@ type view struct {
 	scale                   float32
 	dirty                   []image.Rectangle
 	needsLayout             bool
+	reflowed                bool
 	hover, pressed, focused *Element
 	hoveredRow              int
 	focusVisible            bool
@@ -260,7 +261,11 @@ func (v *view) frame(force bool) {
 		v.accessDirty = true
 		v.scrolling = nil
 		r := Rect{W: float32(w) / scale, H: float32(h) / scale}
+		v.reflowed = false
 		v.layout(v.root, r, r)
+		if v.reflowed {
+			v.layout(v.root, r, r)
+		}
 		if v.dialog != nil {
 			dw, dh := v.measure(v.dialog)
 			dw = min(dw, max(0, r.W-32))

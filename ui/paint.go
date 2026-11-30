@@ -21,6 +21,7 @@ type Painter struct {
 	theme            Theme
 	originX, originY float32
 	bounds           Rect
+	disabled         bool
 	// solid is the latest opaque fill with nothing drawn over it since, so text
 	// on it can copy pre-blended glyphs.
 	solid      image.Rectangle
@@ -30,6 +31,9 @@ type Painter struct {
 // Bounds is the canvas's local logical rectangle; Theme is its current palette.
 func (p *Painter) Bounds() Rect { return p.bounds }
 func (p *Painter) Theme() Theme { return p.theme }
+
+// Disabled reports whether the canvas or an ancestor is disabled.
+func (p *Painter) Disabled() bool { return p.disabled }
 
 func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 	r = r.Intersect(p.clip).Intersect(p.dst.Rect)
@@ -743,6 +747,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			v.canvas = nil // Keep this painter private to the active draw callback.
 			*canvas = *p
 			canvas.originX, canvas.originY = r.X, r.Y
+			canvas.disabled = disabled
 			canvas.bounds = Rect{W: r.W, H: r.H}
 			e.draw(canvas)
 			*canvas = Painter{}

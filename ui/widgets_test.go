@@ -73,6 +73,34 @@ func TestTabsSegmentsAndAccordion(t *testing.T) {
 	}
 }
 
+func TestSegmentWidthWrappedLabelAndDisabledCanvas(t *testing.T) {
+	label := WrappedText("alpha beta gamma delta epsilon")
+	col := Column(label).Width(80)
+	menu := Segmented([]string{"A", "BB", "CCC"}, 0)
+	menu.Width(242)
+	var disabled bool
+	parent := Box(Canvas(20, 20, func(p *Painter) { disabled = p.Disabled() }))
+	v := NewTester(Column(Row(col), Row(menu.Element), parent), 500, 400)
+	defer v.Close()
+	narrow := label.Bounds().H
+	col.Width(380)
+	parent.Disabled(true)
+	v.Step()
+	if label.Bounds().H >= narrow || !disabled {
+		t.Fatal("wrapped label or inherited disabled state did not update")
+	}
+	for _, b := range menu.buttons {
+		if b.Bounds().W != 80 {
+			t.Fatalf("segment width %v", b.Bounds().W)
+		}
+	}
+	parent.Disabled(false)
+	v.Step()
+	if disabled {
+		t.Fatal("canvas still appears disabled")
+	}
+}
+
 func TestMenuBreadcrumbsAndDialog(t *testing.T) {
 	chosen := 0
 	menu := Dropdown("Actions", MenuItem{Label: "Blocked", Action: func() { chosen += 100 }, Disabled: true}, MenuItem{Label: "Run", Action: func() { chosen++ }})

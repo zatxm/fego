@@ -6,11 +6,34 @@ import (
 	"unicode"
 )
 
+type wrappedLabel struct {
+	source, lines string
+	width, size   float32
+	bold          bool
+}
+
 func (v *view) labelText(e *Element) string {
 	if wrapped, ok := v.dialogLines[e]; ok {
 		return wrapped
 	}
+	if wrap := e.wrap; wrap != nil && wrap.width > 0 && wrap.source == e.text {
+		return wrap.lines
+	}
 	return e.text
+}
+
+func (v *view) reflowLabel(e *Element, width float32) {
+	w := e.wrap
+	size := v.font(e)
+	if width <= 0 || w.width == width && w.size == size && w.bold == e.style.bold && w.source == e.text {
+		return
+	}
+	previous := v.labelText(e)
+	w.width, w.size, w.bold, w.source = width, size, e.style.bold, e.text
+	w.lines = v.wrapLabel(e.text, width, size, w.bold)
+	if w.lines != previous {
+		v.reflowed = true
+	}
 }
 
 func (v *view) fitDialog(bounds, screen Rect) Rect {

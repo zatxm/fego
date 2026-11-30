@@ -157,6 +157,7 @@ type Element struct {
 // widget holds state used by controls but not by plain boxes and labels.
 type widget struct {
 	editor                                              *editorState
+	wrap                                                *wrappedLabel
 	placeholder, floatingLabel                          string
 	checked, multiline, password, currentPage, readOnly bool
 	persistentPlaceholder                               bool
@@ -261,6 +262,13 @@ func ScrollView(content *Element) *Element {
 	return e
 }
 func Text(s string) *Element { e := element(kText); e.text = s; return e }
+
+// WrappedText creates a label that reflows when its available width changes.
+func WrappedText(s string) *Element {
+	e := Text(s).FillWidth()
+	e.own().wrap = &wrappedLabel{}
+	return e
+}
 func Button(s string, click func()) *Element {
 	e := element(kButton).Radius(8)
 	e.text = s
@@ -490,7 +498,7 @@ func (e *Element) SetText(s string) *Element {
 	}
 	if e.text != s {
 		variable := e.kind == kText || e.kind == kButton || e.kind == kCheck || e.kind == kSwitch || e.kind == kRadio
-		layout := variable && e.style.w == 0
+		layout := variable && (e.style.w == 0 || e.wrap != nil)
 		if !layout && e.kind == kText && e.style.h == 0 && e.view != nil && e.view.dialog != nil {
 			for parent := e.parent; parent != nil; parent = parent.parent {
 				if parent == e.view.dialog {
