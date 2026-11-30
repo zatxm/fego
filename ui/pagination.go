@@ -19,7 +19,9 @@ const (
 const pageButtonSize = 36
 
 // Pagination shows page navigation and an editable current page. Page numbers
-// start at 1. Use PaginationWithTotal to also display the total record count.
+// start at 1. Controls are centered by default. Use Justify(Start) or
+// Justify(End) to align the group to an edge, or PaginationWithTotal to also
+// display the total record count.
 func Pagination(page, pages int, onChange func(int)) *Element {
 	return pagination(page, pages, -1, onChange)
 }
@@ -33,7 +35,7 @@ func pagination(page, pages, total int, onChange func(int)) *Element {
 	pages = max(1, pages)
 	page = min(max(1, page), pages)
 
-	bar := Row().Gap(4).FillWidth().Label("Pagination")
+	bar := Row().Gap(4).FillWidth().Justify(Center).Label("Pagination")
 	bar.own().pagination = pageBar
 	makeButton := func(kind pageControl, name string, click func()) *Element {
 		b := Button("", click).Label(name).Height(pageButtonSize).Radius(10).MinWidth(pageButtonSize)
@@ -238,7 +240,14 @@ func (v *view) layoutPagination(bar *Element, r, clip Rect) {
 		statusW = min(statusW, r.W*.55)
 	}
 	fit := min(1, max(0, r.W-statusW-sectionGap)/max(1, navW))
-	x := r.X + max(0, (r.W-navW*fit-sectionGap-statusW)/2)
+	free := max(0, r.W-navW*fit-sectionGap-statusW)
+	x := r.X
+	switch bar.style.justify {
+	case Center:
+		x += free / 2
+	case End:
+		x += free
+	}
 	clip = clip.intersect(r)
 	for _, child := range navigation {
 		if child.hidden || hideDots && child.pagination == pageDots {

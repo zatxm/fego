@@ -64,6 +64,27 @@ func TestPaginationNavigation(t *testing.T) {
 	}
 }
 
+func TestPaginationAlignment(t *testing.T) {
+	for _, width := range []int{280, 1280} {
+		for _, align := range []Align{Start, Center, End} {
+			pager := PaginationWithTotal(5, 20, 390, nil)
+			if align != Center {
+				pager.Justify(align)
+			}
+			host := NewTester(Column(pager).Fill(), width, 100)
+			first := pager.children[0].Bounds()
+			status := pager.children[len(pager.children)-1].Bounds()
+			left := first.X - pager.Bounds().X
+			right := pager.Bounds().X + pager.Bounds().W - status.X - status.W
+			host.Close()
+			if left < -1 || right < -1 || align == Start && left > 1 ||
+				align == Center && math.Abs(float64(left-right)) > 1 || align == End && right > 1 {
+				t.Fatalf("width %d, alignment %v: left and right margins %v, %v", width, align, left, right)
+			}
+		}
+	}
+}
+
 func TestPaginationCompactAndBounds(t *testing.T) {
 	pager := Pagination(50, 100, nil)
 	doc := View(Column(pager).Fill())
