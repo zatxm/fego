@@ -170,6 +170,7 @@ type widget struct {
 	rowText                                             func(int) string
 	*tableState
 	*treeState
+	richWrap       *richWrap
 	spans          []Span
 	bitmap         image.Image
 	draw           func(*Painter)

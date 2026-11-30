@@ -663,6 +663,21 @@ func (v *view) activate(e *Element, x, y float32) {
 			e.onSelect(index)
 		}
 	case kRichText:
+		if rw := e.richWrap; rw != nil {
+			dx, dy := x-e.rect.X, y-e.rect.Y
+			for _, run := range rw.runs[rw.firstAt(dy):] {
+				if run.rect.Y > dy {
+					break
+				}
+				if run.rect.contains(dx, dy) {
+					if link := e.spans[run.span].Link; link != "" && e.onLink != nil {
+						e.onLink(link)
+					}
+					break
+				}
+			}
+			break
+		}
 		left := e.rect.X
 		for _, sp := range e.spans {
 			w, _ := v.text.Measure(sp.Text, v.font(e), sp.Bold || e.style.bold)

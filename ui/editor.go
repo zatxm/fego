@@ -551,7 +551,7 @@ func MarkdownEditor(source string, onLink func(string)) *Element {
 				var blocks []markdownBlock
 				markdownBlocks(rendered, func(block markdownBlock) { blocks = append(blocks, block) })
 				list := VirtualList(VirtualListOptions{Count: len(blocks), EstimatedHeight: 30}, func(i int) *Element {
-					return blocks[i].element(onLink)
+					return blocks[i].element(onLink, false)
 				})
 				preview = list.Element.Grow(1)
 			}

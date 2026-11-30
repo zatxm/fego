@@ -48,6 +48,10 @@ func (v *view) measure(e *Element) (w, h float32) {
 	case kText:
 		w, h = v.text.Measure(v.labelText(e), font, s.bold)
 	case kRichText:
+		if rw := e.richWrap; rw != nil && rw.width > 0 {
+			w, h = rw.width, rw.height
+			break
+		}
 		for _, sp := range e.spans {
 			sw, sh := v.text.Measure(sp.Text, font, sp.Bold || s.bold)
 			w += sw
@@ -152,6 +156,8 @@ func (v *view) layout(e *Element, r, clip Rect) {
 	}
 	if e.wrap != nil {
 		v.reflowLabel(e, r.W)
+	} else if e.richWrap != nil {
+		v.reflowRich(e, r.W)
 	}
 	s := &e.style
 	inner := e.innerRect()

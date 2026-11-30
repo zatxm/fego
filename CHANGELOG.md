@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 新增`ui.WrappedMarkdown`，在窄面板中自动换行，并保留行内样式与链接。流式追加到`WrappedText`时复用已排好的行。
+
 - 修复弹出菜单、虚拟列表空白处和控件重建后的鼠标指针。虚拟列表可通过Selectable指定可选择的行，浮动标签输入框可用PersistentPlaceholder持续显示提示。
 
 - 新增Document.MonospaceFont，应用可以为画布指定等宽字体和粗体，复用字体回退与字形缓存。

@@ -548,8 +548,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	case kText:
 		label(v.labelText(e), r, fg, s.bold, false)
 	case kRichText:
-		x := r.X
-		for _, sp := range e.spans {
+		draw := func(sp Span, text string, x, y float32) {
 			c := fg
 			if sp.Color.A != 0 {
 				c = sp.Color
@@ -557,7 +556,21 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			if sp.Link != "" {
 				c = t.Accent
 			}
-			p.Label(sp.Text, x, r.Y, font, c, sp.Bold || s.bold)
+			p.Label(text, x, y, font, c, sp.Bold || s.bold)
+		}
+		if rw := e.richWrap; rw != nil {
+			for _, run := range rw.runs[rw.firstAt(e.clip.Y-r.Y):] {
+				y := r.Y + run.rect.Y
+				if y >= e.clip.Y+e.clip.H {
+					break
+				}
+				draw(e.spans[run.span], run.text, r.X+run.rect.X, y)
+			}
+			break
+		}
+		x := r.X
+		for _, sp := range e.spans {
+			draw(sp, sp.Text, x, r.Y)
 			sw, _ := v.text.Measure(sp.Text, font, sp.Bold || s.bold)
 			x += sw
 		}

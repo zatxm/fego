@@ -1,9 +1,9 @@
 package ui
 
 import (
-	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type wrappedLabel struct {
@@ -29,8 +29,16 @@ func (v *view) reflowLabel(e *Element, width float32) {
 		return
 	}
 	previous := v.labelText(e)
+	// Streaming labels only need the last visual line laid out again. The
+	// prefix before it ends at an existing hard or soft line break.
+	if w.width == width && w.size == size && w.bold == e.style.bold && strings.HasPrefix(e.text, w.source) {
+		start := strings.LastIndexByte(w.lines, '\n') + 1
+		tail := len(w.lines) - start
+		w.lines = w.lines[:start] + v.wrapLabel(e.text[len(w.source)-tail:], width, size, w.bold)
+	} else {
+		w.lines = v.wrapLabel(e.text, width, size, e.style.bold)
+	}
 	w.width, w.size, w.bold, w.source = width, size, e.style.bold, e.text
-	w.lines = v.wrapLabel(e.text, width, size, w.bold)
 	if w.lines != previous {
 		v.reflowed = true
 	}
@@ -102,32 +110,26 @@ func (v *view) wrapDialogLabels(e *Element, right float32) {
 
 func (v *view) wrapLabel(text string, width, font float32, bold bool) string {
 	var out strings.Builder
-	for i, line := range strings.Split(text, "\n") {
-		if i > 0 {
+	first := true
+	for line := range strings.SplitSeq(text, "\n") {
+		if !first {
 			out.WriteByte('\n')
 		}
-		r := []rune(line)
-		for len(r) > 0 {
-			fits := func(n int) bool {
-				w, _ := v.text.Measure(string(r[:n]), font, bold)
-				return w <= width
+		first = false
+		for len(line) > 0 {
+			end := v.fittingPrefix(line, width, font, bold)
+			if end == 0 {
+				_, end = utf8.DecodeRuneInString(line)
 			}
-			n := 1
-			for n < len(r) && fits(n) {
-				n = min(n*2, len(r))
-			}
-			end := max(1, sort.Search(n, func(i int) bool { return !fits(i + 1) }))
-			if end < len(r) {
-				for j := end; j > 0; j-- {
-					if unicode.IsSpace(r[j-1]) {
-						end = j
-						break
-					}
+			if end < len(line) {
+				if ws := strings.LastIndexFunc(line[:end], unicode.IsSpace); ws >= 0 {
+					_, n := utf8.DecodeRuneInString(line[ws:])
+					end = ws + n
 				}
 			}
-			out.WriteString(string(r[:end]))
-			r = r[end:]
-			if len(r) != 0 {
+			out.WriteString(line[:end])
+			line = line[end:]
+			if len(line) > 0 {
 				out.WriteByte('\n')
 			}
 		}

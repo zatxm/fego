@@ -281,11 +281,19 @@ func Dialog(title string, content *Element, actions ...*Element) *Element {
 // Markdown renders headings, lists, fenced code, bold text, inline code and
 // links. HTML stays literal text. Links invoke onLink only; they never open
 // a browser or execute a command. Only http, https and mailto are actionable.
-// shortcut: paragraphs keep source line breaks; use width-aware text layout
-// when adding document-style automatic paragraph reflow.
 func Markdown(source string, onLink func(string)) *Element {
+	return markdown(source, onLink, false)
+}
+
+// WrappedMarkdown lays out Markdown within the available width while keeping
+// inline styles, link hit regions and the original source intact.
+func WrappedMarkdown(source string, onLink func(string)) *Element {
+	return markdown(source, onLink, true)
+}
+
+func markdown(source string, onLink func(string), wrap bool) *Element {
 	var rows []*Element
-	markdownBlocks(source, func(block markdownBlock) { rows = append(rows, block.element(onLink)) })
+	markdownBlocks(source, func(block markdownBlock) { rows = append(rows, block.element(onLink, wrap)) })
 	return Column(rows...).Gap(9)
 }
 
@@ -295,18 +303,25 @@ type markdownBlock struct {
 	text, prefix string
 }
 
-func (b markdownBlock) element(onLink func(string)) *Element {
+func (b markdownBlock) element(onLink func(string), wrap bool) *Element {
+	label := Text
+	if wrap {
+		label = WrappedText
+	}
 	switch b.kind {
 	case 'c':
-		return Card(Text(b.text).FontSize(13)).Padding(12).Radius(8)
+		return Card(label(b.text).FontSize(13)).Padding(12).Radius(8)
 	case 'h':
-		return Text(b.text).FontSize(float32(30 - b.depth*2)).Bold()
+		return label(b.text).FontSize(float32(30 - b.depth*2)).Bold()
 	case 's':
 		return Separator()
 	case ' ':
 		return Box().Height(4)
 	}
 	text := RichText(markdownSpans(b.text)...)
+	if wrap {
+		text.richWrap = &richWrap{}
+	}
 	if onLink != nil {
 		text.OnLink(onLink)
 	}
