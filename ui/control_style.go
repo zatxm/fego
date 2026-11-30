@@ -190,6 +190,10 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 	} else if fill.A != 0 {
 		p.RoundRect(r, s.radius, fill)
 	}
+	if e.busy != nil {
+		v.paintBusy(p, e, r, ink)
+		return
+	}
 	font := v.font(e)
 	tw, th := v.text.Measure(e.text, font, s.bold)
 	x, y := r.X+(r.W-tw)/2, r.Y+r.H/2

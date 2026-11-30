@@ -156,6 +156,7 @@ type Element struct {
 
 // widget holds state used by controls but not by plain boxes and labels.
 type widget struct {
+	busy                                                *busyIndicator
 	editor                                              *editorState
 	wrap                                                *wrappedLabel
 	placeholder, floatingLabel                          string
@@ -422,6 +423,9 @@ func (e *Element) Append(children ...*Element) *Element {
 	return e.Children(all...)
 }
 func (e *Element) attach(v *view) {
+	if e.busy != nil && e.view != v {
+		e.busy.stop()
+	}
 	e.view = v
 	for _, c := range e.children {
 		c.attach(v)

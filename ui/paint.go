@@ -525,6 +525,10 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			p.RoundRect(Rect{thumb.X + 5, thumb.Y, 3, thumb.H}, 2, t.Border)
 		}
 	case kBox, kVirtualRow:
+		if e.busy != nil {
+			v.paintBusy(p, e, r, fg)
+			break
+		}
 		if e.kind == kVirtualRow {
 			l := e.parent.virtual
 			index := int(e.rowIndex)
