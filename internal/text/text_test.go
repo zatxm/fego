@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -290,7 +291,7 @@ func TestConcurrentAndClose(t *testing.T) {
 	}
 	workers.Wait()
 	s.Measure("123.45", 16, false)
-	files := make([]*os.File, 0, len(s.sources))
+	files := make([]io.Closer, 0, len(s.sources))
 	for _, src := range s.sources {
 		files = append(files, src.file)
 	}
@@ -301,8 +302,17 @@ func TestConcurrentAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, file := range files {
-		if _, err := file.Stat(); err == nil {
-			t.Fatal("font file left open")
+		switch f := file.(type) {
+		case *os.File:
+			if _, err := f.Stat(); err == nil {
+				t.Fatal("font file left open")
+			}
+		case interface{ released() bool }:
+			if !f.released() {
+				t.Fatal("font mapping left in place")
+			}
+		default:
+			t.Fatalf("unexpected font resource %T", file)
 		}
 	}
 	if w, h := s.Measure("closed", 16, false); w != 0 || h != 0 {

@@ -95,8 +95,9 @@ func TestEditorReusesScrollPixels(t *testing.T) {
 		e := CodeEditor(strings.Repeat("First line 中文\nSecond line\n", 200)).Fill()
 		host := newScrollScreen(View(e), scale, true)
 		host.Send(fego.Event{Kind: fego.Scroll, X: 120 * scale, Y: 140 * scale, DY: 40 * scale})
-		if host.copies != 1 {
-			t.Fatalf("editor at %.2f did not copy pixels", scale)
+		// Only a power-of-two scale shifts logically positioned text exactly.
+		if want := map[bool]int{true: 1, false: 0}[powerOfTwo(scale)]; host.copies != want {
+			t.Fatalf("editor at %.2f copied %d times, want %d", scale, host.copies, want)
 		}
 		checkScrollPixels(t, host)
 		host.Send(fego.Event{Kind: fego.Scroll, X: 120 * scale, Y: 140 * scale, DY: -16 * scale})
@@ -580,7 +581,7 @@ func TestScrollViewCopiesMatchFullLayout(t *testing.T) {
 						h.Send(fego.Event{Kind: fego.Scroll, X: 50 * scale, Y: 65 * scale, DY: dy * scale})
 						checkScrollPixels(t, h)
 					}
-					if native && (kind == "root" || kind == "nested-opaque") && h.copies == 0 {
+					if native && (kind == "root" || kind == "nested-opaque") && powerOfTwo(scale) && h.copies == 0 {
 						t.Fatal("opaque viewport did not reuse pixels")
 					}
 					if (kind == "nested-transparent" || kind == "canvas" || kind == "overlap") && h.copies != 0 {
@@ -593,7 +594,7 @@ func TestScrollViewCopiesMatchFullLayout(t *testing.T) {
 					h.Step()
 					checkScrollPixels(t, h)
 					expected := before
-					if native && (kind == "root" || kind == "nested-opaque") {
+					if native && (kind == "root" || kind == "nested-opaque") && powerOfTwo(scale) {
 						expected++
 					}
 					if h.copies != expected {
@@ -682,7 +683,7 @@ func TestCachedScrollLayoutMatchesNestedFullLayout(t *testing.T) {
 					h.Step()
 					checkScrollPixels(t, h)
 				}
-				if supported && h.copies == 0 {
+				if supported && powerOfTwo(scale) && h.copies == 0 {
 					t.Fatal("cached layout never exercised scroll copy")
 				}
 			})
@@ -922,4 +923,9 @@ func TestFloatingSelectDamagesShortValues(t *testing.T) {
 		}
 		checkScrollPixels(t, h)
 	}
+}
+
+func powerOfTwo(scale float32) bool {
+	frac, _ := math.Frexp(float64(scale))
+	return frac == .5
 }

@@ -6,6 +6,7 @@ package platform
 #include <stdlib.h>
 void fe_wake(void);
 void fe_upload(int x,int y,int width,int height,int stride,const void *pixels);
+int fe_scroll(int x,int y,int width,int height,int dy);
 */
 import "C"
 
@@ -143,6 +144,23 @@ func (w *mobileWindow) PresentRegion(img *image.RGBA) {
 	C.fe_upload(C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()), C.int(img.Stride), unsafe.Pointer(&img.Pix[offset]))
 	runtime.KeepAlive(img)
 }
+
+// ScrollPixels moves retained tile pixels during a frame, so scrolling
+// repaints and uploads only the exposed strips.
+func (w *mobileWindow) ScrollPixels(r image.Rectangle, delta image.Point) bool {
+	if !w.inFrame || delta.X != 0 || delta.Y == 0 || r.Empty() || !r.In(image.Rectangle{Max: w.size}) || abs(delta.Y) >= r.Dy() {
+		return false
+	}
+	return C.fe_scroll(C.int(r.Min.X), C.int(r.Min.Y), C.int(r.Dx()), C.int(r.Dy()), C.int(delta.Y)) != 0
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 func (w *mobileWindow) Present(img *image.RGBA, damage []image.Rectangle) {
 	if img == nil {
 		return

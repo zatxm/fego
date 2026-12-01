@@ -2,18 +2,14 @@
 
 package text
 
-import (
-	"os"
-
-	"golang.org/x/image/font/sfnt"
-)
+import "golang.org/x/image/font/sfnt"
 
 func (s *System) openNamedFont(filename, postscript string) *source {
-	file, err := os.Open(filename)
+	r, file, err := openFontFile(filename)
 	if err != nil {
 		return nil
 	}
-	collection, err := sfnt.ParseCollectionReaderAt(file)
+	collection, err := sfnt.ParseCollectionReaderAt(r)
 	if err == nil {
 		for i := 0; i < collection.NumFonts(); i++ {
 			f, err := collection.Font(i)

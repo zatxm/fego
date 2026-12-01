@@ -848,6 +848,15 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 	p.clip = p.clip.Intersect(Rect{r.X, y0, r.W, r.H - header}.pixels(v.scale))
 	first := max(0, int((e.scroll+float32(p.clip.Min.Y)/p.scale-y0)/rowH)-1)
 	last := min(count, int((e.scroll+float32(p.clip.Max.Y)/p.scale-y0)/rowH)+2)
+	// Rows rasterize in their anchor's frame, shifted by whole device pixels.
+	anchor, offset := e.rowFrame(e.scroll, v.scale)
+	dst, shift := p.dst, image.Pt(0, offset)
+	rows := *dst
+	rows.Rect = rows.Rect.Add(shift)
+	p.dst, p.clip = &rows, p.clip.Add(shift)
+	if !p.solid.Empty() {
+		p.solid = p.solid.Add(shift)
+	}
 	var th, flex float32
 	if !p.clip.Empty() && first < last {
 		_, th = v.text.Measure("Ag", font, false)
@@ -859,7 +868,7 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 	}
 	for i := first; i < last; i++ {
 		bodyClip := p.clip
-		y := y0 + float32(i)*rowH - e.scroll
+		y := y0 + float32(i-anchor)*rowH
 		rr := Rect{r.X, y, r.W, rowH}
 		p.clip = p.clip.Intersect(rr.pixels(v.scale))
 		if p.clip.Empty() {
@@ -927,7 +936,10 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 		}
 		p.clip = bodyClip
 	}
-	p.clip = originalClip
+	p.dst, p.clip = dst, originalClip
+	if !p.solid.Empty() {
+		p.solid = p.solid.Sub(shift)
+	}
 	headerClip := p.clip.Intersect(Rect{r.X, r.Y, r.W, header}.pixels(v.scale))
 	if e.kind == kTable && !headerClip.Empty() {
 		p.clip = headerClip
@@ -946,6 +958,20 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 	if thumb := e.rowScrollThumb(e.scroll); thumb.H > 0 {
 		p.RoundRect(thumb, 2, mix(t.Border, t.Muted, .3))
 	}
+}
+
+// rowFrame splits a row widget's scroll offset into an anchor row and the
+// whole device pixels its rows are shifted by. Rows rasterize at coordinates
+// relative to the anchor, which stay the same while scrolling, so moving
+// between offsets of one anchor moves the pixels exactly; retained pixels can
+// then be copied at any scale. Rows sit within half a device pixel of
+// their logical position.
+func (e *Element) rowFrame(scroll, scale float32) (anchor, offset int) {
+	const span = 256
+	rowH := float64(e.rowHeight())
+	anchor = max(0, int(float64(scroll)/rowH)) / span * span
+	offset = int(math.Round((float64(scroll) - float64(anchor)*rowH) * float64(scale)))
+	return anchor, offset
 }
 
 func (e *Element) rowScrollThumb(scroll float32) Rect {

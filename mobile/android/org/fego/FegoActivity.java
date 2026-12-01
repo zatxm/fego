@@ -12,7 +12,11 @@ import android.view.inputmethod.*;
 import android.widget.*;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Map;
 import org.json.*;
 
 public final class FegoActivity extends Activity {
@@ -251,6 +255,7 @@ public final class FegoActivity extends Activity {
       int columns = (w + TILE - 1) / TILE;
       visibleTiles = columns * ((h + TILE - 1) / TILE);
       if (columns != cols) releaseTiles();
+      dropLayer();
       cols = columns;
       reset = true;
     }
@@ -258,7 +263,219 @@ public final class FegoActivity extends Activity {
     void releaseTiles() {
       tiles = new Bitmap[0];
       colors = new int[0];
+      dropLayer();
       reset = true;
+    }
+
+    // A scrolled rectangle keeps its pixels in a layer translated by layerOffset.
+    // Scrolling then moves the layer instead of rewriting and re-uploading tiles;
+    // only newly exposed strips arrive as uploads.
+    boolean layer;
+    int layerX, layerY, layerW, layerH, layerOffset;
+    final HashMap<Long, Bitmap> layerTiles = new HashMap<>();
+    final HashMap<Long, Integer> layerColors = new HashMap<>();
+    final ArrayDeque<Bitmap> spare = new ArrayDeque<>();
+    final int[] layerState = new int[6];
+    final Paint copy = new Paint();
+
+    {
+      copy.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC));
+    }
+
+    static long key(int col, int row) {
+      return ((long) row << 32) | (col & 0xffffffffL);
+    }
+
+    int[] layerState() {
+      layerState[0] = layer ? 1 : 0;
+      layerState[1] = layerX;
+      layerState[2] = layerY;
+      layerState[3] = layerW;
+      layerState[4] = layerH;
+      layerState[5] = layerOffset;
+      return layerState;
+    }
+
+    Bitmap spareTile() {
+      Bitmap b = spare.poll();
+      if (b == null) {
+        b = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.ARGB_8888);
+        b.setDensity(Bitmap.DENSITY_NONE);
+      }
+      return b;
+    }
+
+    // Keep one tile row for the row that scrolls in next; free the rest now
+    // instead of waiting for the garbage collector. Before Android 8 a frame
+    // still being rendered may hold the pixels, so leave those to the collector.
+    void recycle(Bitmap b) {
+      if (b == null) return;
+      if (spare.size() < cols) spare.push(b);
+      else free(b);
+    }
+
+    static void free(Bitmap b) {
+      if (Build.VERSION.SDK_INT >= 26) b.recycle();
+    }
+
+    // Layer tiles use layer coordinates: screen y minus layerOffset.
+    Bitmap layerTile(int col, int row, int x, int y, int w, int h, int color) {
+      long k = key(col, row);
+      Bitmap tile = layerTiles.get(k);
+      Integer solid = layerColors.get(k);
+      boolean wholeTile = x == 0 && y == 0 && w == TILE && h == TILE;
+      boolean matchingSolid = tile == null && (solid == null || solid == color);
+      if (color != 0 && (wholeTile || matchingSolid)) {
+        recycle(layerTiles.remove(k));
+        layerColors.put(k, color);
+        return null;
+      }
+      if (tile == null) {
+        tile = spareTile();
+        tile.eraseColor(solid != null ? solid : 0);
+        layerColors.remove(k);
+        layerTiles.put(k, tile);
+      }
+      return tile;
+    }
+
+    // A second after scrolling stops, the layer's pixels return to the screen
+    // tiles and its extra tiles are freed.
+    final Runnable settle =
+        () -> {
+          if (layer) {
+            flattenLayer();
+            invalidate();
+          }
+        };
+
+    boolean scroll(int x, int y, int w, int h, int dy) {
+      if (!layer || x != layerX || y != layerY || w != layerW || h != layerH) {
+        flattenLayer();
+        createLayer(x, y, w, h);
+      }
+      removeCallbacks(settle);
+      postDelayed(settle, 1000);
+      layerOffset += dy;
+      // Drop tiles that left the visible part of the layer.
+      int top = layerY - layerOffset, bottom = layerY + layerH - layerOffset;
+      for (Iterator<Map.Entry<Long, Bitmap>> it = layerTiles.entrySet().iterator(); it.hasNext(); ) {
+        Map.Entry<Long, Bitmap> e = it.next();
+        int row = (int) (e.getKey() >> 32);
+        if (row * TILE >= bottom || (row + 1) * TILE <= top) {
+          recycle(e.getValue());
+          it.remove();
+        }
+      }
+      for (Iterator<Long> it = layerColors.keySet().iterator(); it.hasNext(); ) {
+        int row = (int) (it.next() >> 32);
+        if (row * TILE >= bottom || (row + 1) * TILE <= top) it.remove();
+      }
+      return true;
+    }
+
+    // The new layer starts with the screen pixels inside its rectangle.
+    void createLayer(int x, int y, int w, int h) {
+      layer = true;
+      layerX = x;
+      layerY = y;
+      layerW = w;
+      layerH = h;
+      layerOffset = 0;
+      for (int row = y / TILE; row <= (y + h - 1) / TILE; row++) {
+        for (int col = x / TILE; col <= (x + w - 1) / TILE; col++) {
+          int i = row * cols + col;
+          if (col >= cols || i >= Math.min(visibleTiles, tiles.length)) continue;
+          int x0 = col * TILE, y0 = row * TILE;
+          // The layer hides screen tiles it covers entirely; move those.
+          boolean covered = x0 >= x && y0 >= y && x0 + TILE <= x + w && y0 + TILE <= y + h;
+          Bitmap t = tiles[i];
+          if (t != null) {
+            if (covered && t.getWidth() == TILE && t.getHeight() == TILE) {
+              layerTiles.put(key(col, row), t);
+            } else {
+              Bitmap b = spareTile();
+              new Canvas(b).drawBitmap(t, 0, 0, copy);
+              layerTiles.put(key(col, row), b);
+            }
+          } else if (colors[i] != 0) {
+            layerColors.put(key(col, row), colors[i]);
+          }
+          if (covered) {
+            tiles[i] = null;
+            colors[i] = 0;
+          }
+        }
+      }
+    }
+
+    // Writes the layer back into screen tiles, so another rectangle can scroll.
+    void flattenLayer() {
+      if (!layer) return;
+      for (int row = layerY / TILE; row <= (layerY + layerH - 1) / TILE; row++) {
+        for (int col = layerX / TILE; col <= (layerX + layerW - 1) / TILE; col++) {
+          int x0 = col * TILE, y0 = row * TILE;
+          int left = Math.max(layerX, x0), top = Math.max(layerY, y0);
+          int right = Math.min(layerX + layerW, x0 + TILE), bottom = Math.min(layerY + layerH, y0 + TILE);
+          int i = row * cols + col;
+          int solid = solidLayer(col, top - layerOffset, bottom - layerOffset);
+          if (solid != 0 && col < cols && i < Math.min(visibleTiles, tiles.length)
+              && left == x0 && top == y0 && right == Math.min(x0 + TILE, getWidth())
+              && bottom == Math.min(y0 + TILE, getHeight())) {
+            // A covered screen tile showing one color needs no bitmap.
+            tiles[i] = null;
+            colors[i] = solid;
+            continue;
+          }
+          Bitmap dst = tile(col, row, left - x0, top - y0, right - left, bottom - top, 0);
+          if (dst == null) continue;
+          Canvas c = new Canvas(dst);
+          c.clipRect(left - x0, top - y0, right - x0, bottom - y0);
+          drawLayer(c, copy, -x0, layerOffset - y0, left, top - layerOffset, right, bottom - layerOffset);
+        }
+      }
+      dropLayer();
+    }
+
+    // solidLayer returns the color filling a layer column between layer rows
+    // top and bottom, or zero when any of it holds pixels.
+    int solidLayer(int col, int top, int bottom) {
+      int color = 0;
+      for (int row = Math.floorDiv(top, TILE); row * TILE < bottom; row++) {
+        Integer c = layerColors.get(key(col, row));
+        if (c == null || layerTiles.containsKey(key(col, row)) || (color != 0 && c != color)) return 0;
+        color = c;
+      }
+      return color;
+    }
+
+    // Draws layer tiles overlapping the layer-space rectangle, shifted by dx, dy.
+    void drawLayer(Canvas c, Paint p, int dx, int dy, int left, int top, int right, int bottom) {
+      for (int row = Math.floorDiv(top, TILE); row * TILE < bottom; row++) {
+        for (int col = Math.floorDiv(left, TILE); col * TILE < right; col++) {
+          long k = key(col, row);
+          Bitmap b = layerTiles.get(k);
+          if (b != null) {
+            c.drawBitmap(b, col * TILE + dx, row * TILE + dy, p);
+          } else {
+            Integer color = layerColors.get(k);
+            if (color != null) {
+              solidPaint.setColor(color);
+              c.drawRect(
+                  col * TILE + dx, row * TILE + dy, (col + 1) * TILE + dx, (row + 1) * TILE + dy, solidPaint);
+            }
+          }
+        }
+      }
+    }
+
+    void dropLayer() {
+      for (Bitmap b : layerTiles.values()) recycle(b);
+      layerTiles.clear();
+      layerColors.clear();
+      for (Bitmap b : spare) free(b);
+      spare.clear();
+      layer = false;
     }
 
     Bitmap tile(int col, int row, int x, int y, int w, int h, int color) {
@@ -318,6 +535,20 @@ public final class FegoActivity extends Activity {
           canvas.drawRect(
               x, y, Math.min(x + TILE, getWidth()), Math.min(y + TILE, getHeight()), solidPaint);
         }
+      }
+      if (layer) {
+        canvas.save();
+        canvas.clipRect(layerX, layerY, layerX + layerW, layerY + layerH);
+        drawLayer(
+            canvas,
+            paint,
+            0,
+            layerOffset,
+            layerX,
+            layerY - layerOffset,
+            layerX + layerW,
+            layerY + layerH - layerOffset);
+        canvas.restore();
       }
     }
 

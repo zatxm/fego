@@ -10,7 +10,7 @@
 // The Activity class owns only a weak reference to the currently attached view.
 static JavaVM *vm;
 static jclass host;
-static jmethodID wake, tile, current;
+static jmethodID wake, tile, current, layer_tile, layer_state, scroll;
 static _Thread_local JNIEnv *frame_env;
 static _Thread_local jobject frame_view;
 extern void FegoStart(void);
@@ -26,7 +26,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *jvm, void *unused) {
     wake = (*env)->GetStaticMethodID(env, cls, "wake", "()V");
     tile = (*env)->GetMethodID(env, cls, "tile", "(IIIIIII)Landroid/graphics/Bitmap;");
     current = (*env)->GetStaticMethodID(env, cls, "currentView", "()Lorg/fego/FegoActivity$Surface;");
-    if (!host || !wake || !tile || !current)
+    layer_tile = (*env)->GetMethodID(env, cls, "layerTile", "(IIIIIII)Landroid/graphics/Bitmap;");
+    layer_state = (*env)->GetMethodID(env, cls, "layerState", "()[I");
+    scroll = (*env)->GetMethodID(env, cls, "scroll", "(IIIII)Z");
+    if (!host || !wake || !tile || !current || !layer_tile || !layer_state || !scroll)
         return JNI_ERR;
     vm = jvm;
     return JNI_VERSION_1_6;
@@ -64,6 +67,39 @@ static uint32_t solid_color(const uint8_t *pixels, int w, int h, int stride) {
            ((uint32_t)pixels[1] << 8) | pixels[2];
 }
 
+static int floor_div(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// Copies a window rectangle into the tiles returned by method, whose grid is
+// shifted up by offset: the scroll layer's tiles are in layer coordinates.
+static void upload_grid(JNIEnv *env, jobject view, jmethodID method, int offset, int x, int y, int width,
+                        int height, int stride, const uint8_t *pixels) {
+    for (int top = y; top < y + height;) {
+        int ly = top - offset, ty = floor_div(ly, TILE), dy = ly - ty * TILE, h = TILE - dy;
+        if (h > y + height - top)
+            h = y + height - top;
+        for (int left = x; left < x + width;) {
+            int tx = left / TILE, dx = left % TILE, w = TILE - dx;
+            if (w > x + width - left)
+                w = x + width - left;
+            const uint8_t *src = pixels + (top - y) * stride + (left - x) * 4;
+            uint32_t color = solid_color(src, w, h, stride);
+            jobject bitmap = (*env)->CallObjectMethod(env, view, method, tx, ty, dx, dy, w, h, (jint)color);
+            AndroidBitmapInfo info;
+            void *dst;
+            if (bitmap && AndroidBitmap_getInfo(env, bitmap, &info) == 0 && dx + w <= (int)info.width &&
+                dy + h <= (int)info.height && AndroidBitmap_lockPixels(env, bitmap, &dst) == 0) {
+                for (int row = 0; row < h; row++)
+                    memcpy((char *)dst + (dy + row) * info.stride + dx * 4, src + row * stride, w * 4);
+                AndroidBitmap_unlockPixels(env, bitmap);
+            }
+            if (bitmap)
+                (*env)->DeleteLocalRef(env, bitmap);
+            left += w;
+        }
+        top += h;
+    }
+}
+
 void fe_upload(int x, int y, int width, int height, int stride, const void *pixels) {
     JNIEnv *env = frame_env;
     jobject view = frame_view;
@@ -75,36 +111,46 @@ void fe_upload(int x, int y, int width, int height, int stride, const void *pixe
         if (!view)
             return;
     }
-    for (int top = y; top < y + height;) {
-        int ty = top / TILE, dy = top % TILE, h = TILE - dy;
-        if (h > y + height - top)
-            h = y + height - top;
-        for (int left = x; left < x + width;) {
-            int tx = left / TILE, dx = left % TILE, w = TILE - dx;
-            if (w > x + width - left)
-                w = x + width - left;
-            const uint8_t *src = (const uint8_t *)pixels + (top - y) * stride + (left - x) * 4;
-            uint32_t color = solid_color(src, w, h, stride);
-            jobject bitmap = (*env)->CallObjectMethod(env, view, tile, tx, ty, dx, dy, w, h, (jint)color);
-            AndroidBitmapInfo info;
-            void *dst;
-            if (bitmap && AndroidBitmap_getInfo(env, bitmap, &info) == 0 && dx + w <= (int)info.width &&
-                dy + h <= (int)info.height && AndroidBitmap_lockPixels(env, bitmap, &dst) == 0) {
-                for (int row = 0; row < h; row++)
-                    memcpy((char *)dst + (dy + row) * info.stride + dx * 4,
-                           src + row * stride, w * 4);
-                AndroidBitmap_unlockPixels(env, bitmap);
-            }
-            if (bitmap)
-                (*env)->DeleteLocalRef(env, bitmap);
-            left += w;
-        }
-        top += h;
+    const uint8_t *p = pixels;
+    jint l[6] = {0};
+    jintArray state = (*env)->CallObjectMethod(env, view, layer_state);
+    if (state) {
+        (*env)->GetIntArrayRegion(env, state, 0, 6, l);
+        (*env)->DeleteLocalRef(env, state);
+    }
+    // Pixels inside the scroll layer go to its tiles; the rest to the screen.
+    int ix0 = x > l[1] ? x : l[1], iy0 = y > l[2] ? y : l[2];
+    int ix1 = x + width < l[1] + l[3] ? x + width : l[1] + l[3];
+    int iy1 = y + height < l[2] + l[4] ? y + height : l[2] + l[4];
+    if (!l[0] || ix0 >= ix1 || iy0 >= iy1) {
+        upload_grid(env, view, tile, 0, x, y, width, height, stride, p);
+    } else {
+        upload_grid(env, view, layer_tile, l[5], ix0, iy0, ix1 - ix0, iy1 - iy0, stride,
+                    p + (iy0 - y) * stride + (ix0 - x) * 4);
+        if (iy0 > y)
+            upload_grid(env, view, tile, 0, x, y, width, iy0 - y, stride, p);
+        if (iy1 < y + height)
+            upload_grid(env, view, tile, 0, x, iy1, width, y + height - iy1, stride, p + (iy1 - y) * stride);
+        if (ix0 > x)
+            upload_grid(env, view, tile, 0, x, iy0, ix0 - x, iy1 - iy0, stride, p + (iy0 - y) * stride);
+        if (ix1 < x + width)
+            upload_grid(env, view, tile, 0, ix1, iy0, x + width - ix1, iy1 - iy0, stride,
+                        p + (iy0 - y) * stride + (ix1 - x) * 4);
     }
     if (!frame_view) {
         (*env)->DeleteLocalRef(env, view);
         fe_wake();
     }
+}
+
+// fe_scroll moves a window rectangle's pixels by dy during a frame. The view
+// translates its scroll layer instead of rewriting tile pixels, so the GPU
+// keeps the textures it already has.
+int fe_scroll(int x, int y, int width, int height, int dy) {
+    JNIEnv *env = frame_env;
+    if (!env || !frame_view)
+        return 0;
+    return (*env)->CallBooleanMethod(env, frame_view, scroll, x, y, width, height, dy) ? 1 : 0;
 }
 
 JNIEXPORT void JNICALL Java_org_fego_FegoActivity_start(JNIEnv *env, jclass cls) { FegoStart(); }

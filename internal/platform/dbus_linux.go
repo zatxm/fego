@@ -570,6 +570,7 @@ type dbusConn struct {
 	calls    map[uint32]chan *dbusMessage
 	closed   bool
 	exports  map[dbusPath]map[string]any // subtree root -> interface -> object
+	paths    map[dbusPath]map[string]any // exact path -> interface -> object
 	onSignal atomic.Pointer[func(*dbusMessage)]
 }
 
@@ -769,6 +770,16 @@ func (c *dbusConn) Export(root dbusPath, objects map[string]any) {
 	c.mu.Unlock()
 }
 
+// ExportPath serves only path itself with the given interface objects.
+func (c *dbusConn) ExportPath(path dbusPath, objects map[string]any) {
+	c.mu.Lock()
+	if c.paths == nil {
+		c.paths = map[dbusPath]map[string]any{}
+	}
+	c.paths[path] = objects
+	c.mu.Unlock()
+}
+
 func (c *dbusConn) read(r *bufio.Reader) {
 	defer c.Close()
 	for {
@@ -810,6 +821,9 @@ func (c *dbusConn) serve(m *dbusMessage) {
 func (c *dbusConn) objects(path dbusPath) map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if objects, ok := c.paths[path]; ok {
+		return objects
+	}
 	for root, objects := range c.exports {
 		if path == root || strings.HasPrefix(string(path), string(root)+"/") {
 			return objects
@@ -862,8 +876,8 @@ func (c *dbusConn) dispatch(m *dbusMessage) ([]any, *dbusError) {
 		if len(args) == 0 {
 			return nil, &dbusError{"org.freedesktop.DBus.Error.InvalidArgs", "missing arguments"}
 		}
-		v := reflect.ValueOf(args[0])
-		if !v.IsValid() || v.Type() != p {
+		v, ok := dbusConvert(args[0], p)
+		if !ok {
 			return nil, &dbusError{"org.freedesktop.DBus.Error.InvalidArgs", "argument type mismatch"}
 		}
 		in = append(in, v)
@@ -884,6 +898,66 @@ func (c *dbusConn) dispatch(m *dbusMessage) ([]any, *dbusError) {
 		body = append(body, v.Interface())
 	}
 	return body, nil
+}
+
+// dbusConvert turns a decoded value into a method parameter of type t:
+// arrays, dicts and structs decode generically as []any and map[any]any.
+func dbusConvert(v any, t reflect.Type) (reflect.Value, bool) {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return rv, false
+	}
+	if rv.Type() == t {
+		return rv, true
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return rv, rv.Type().AssignableTo(t)
+	case reflect.Slice:
+		items, ok := v.([]any)
+		if !ok {
+			return rv, false
+		}
+		out := reflect.MakeSlice(t, len(items), len(items))
+		for i, item := range items {
+			e, ok := dbusConvert(item, t.Elem())
+			if !ok {
+				return rv, false
+			}
+			out.Index(i).Set(e)
+		}
+		return out, true
+	case reflect.Map:
+		entries, ok := v.(map[any]any)
+		if !ok {
+			return rv, false
+		}
+		out := reflect.MakeMapWithSize(t, len(entries))
+		for key, value := range entries {
+			k, ok := dbusConvert(key, t.Key())
+			e, ok2 := dbusConvert(value, t.Elem())
+			if !ok || !ok2 {
+				return rv, false
+			}
+			out.SetMapIndex(k, e)
+		}
+		return out, true
+	case reflect.Struct:
+		fields, ok := v.([]any)
+		if !ok || t == dbusVariantType || len(fields) != t.NumField() {
+			return rv, false
+		}
+		out := reflect.New(t).Elem()
+		for i, field := range fields {
+			f, ok := dbusConvert(field, t.Field(i).Type)
+			if !ok || !out.Field(i).CanSet() {
+				return rv, false
+			}
+			out.Field(i).Set(f)
+		}
+		return out, true
+	}
+	return rv, false
 }
 
 // dbusIntrospectMethods writes interface methods in introspection XML.

@@ -469,9 +469,11 @@ func (e *Element) rowPixels(row int, scale float32) image.Rectangle {
 	if row < 0 || row >= e.rowCount() {
 		return image.Rectangle{}
 	}
+	// Match paintRows, which places rows in their anchor's frame.
 	y0 := e.rect.Y + e.headerHeight()
-	y := y0 + float32(row)*e.rowHeight() - e.scroll
-	r := (Rect{e.rect.X, y, e.rect.W, e.rowHeight()}).pixels(scale).Intersect(e.clip.pixels(scale))
+	anchor, offset := e.rowFrame(e.scroll, scale)
+	y := y0 + float32(row-anchor)*e.rowHeight()
+	r := (Rect{e.rect.X, y, e.rect.W, e.rowHeight()}).pixels(scale).Sub(image.Pt(0, offset)).Intersect(e.clip.pixels(scale))
 	r.Min.Y = max(r.Min.Y, int(math.Floor(float64(y0*scale))))
 	return r
 }

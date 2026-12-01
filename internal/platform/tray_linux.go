@@ -3,25 +3,25 @@
 package platform
 
 import (
-	"context"
 	_ "embed"
+	"errors"
 	"image"
+	"os"
 	"reflect"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/godbus/dbus/v5"
 )
 
 const (
-	sniPath     dbus.ObjectPath = "/StatusNotifierItem"
-	menuPath    dbus.ObjectPath = "/Menu"
-	sniIface                    = "org.kde.StatusNotifierItem"
-	menuIface                   = "com.canonical.dbusmenu"
-	propsIface                  = "org.freedesktop.DBus.Properties"
-	watcher                     = "org.kde.StatusNotifierWatcher"
-	watcherPath dbus.ObjectPath = "/StatusNotifierWatcher"
+	sniPath     dbusPath = "/StatusNotifierItem"
+	menuPath    dbusPath = "/Menu"
+	sniIface             = "org.kde.StatusNotifierItem"
+	menuIface            = "com.canonical.dbusmenu"
+	propsIface           = "org.freedesktop.DBus.Properties"
+	watcher              = "org.kde.StatusNotifierWatcher"
+	watcherPath dbusPath = "/StatusNotifierWatcher"
 )
 
 // The tray interfaces are fixed. Serving their descriptions directly avoids
@@ -35,7 +35,7 @@ var menuSchema string
 
 type traySchema string
 
-func (s traySchema) Introspect() (string, *dbus.Error) { return string(s), nil }
+func (s traySchema) Introspect() (string, *dbusError) { return string(s), nil }
 
 type linuxPixmap struct {
 	Width, Height int32
@@ -49,14 +49,19 @@ type linuxToolTip struct {
 }
 
 type linuxTray struct {
-	conn      *dbus.Conn
-	cancel    context.CancelFunc
+	conn      *dbusConn
 	click     func(int32)
 	available atomic.Bool
 	mu        sync.RWMutex
 	state     TrayState
 	pixmap    []linuxPixmap
 	revision  uint32
+	// Signals only set these and wake watch, so the reader never blocks
+	// and no signal is lost while a registration call is in progress.
+	reregister, recheck atomic.Bool
+	wake                chan struct{}
+	done                chan struct{}
+	closeOnce           sync.Once
 }
 
 func sniPixmap(icon *image.NRGBA) []linuxPixmap {
@@ -73,93 +78,107 @@ func (b *xBackend) NewTray(s TrayState, click func(int32)) (Tray, error) {
 	return newLinuxTray(s, click)
 }
 
+// traySessionBus finds the session bus like other clients, without
+// launching one: a new bus would have no tray host.
+func traySessionBus() string {
+	if address := os.Getenv("DBUS_SESSION_BUS_ADDRESS"); address != "" {
+		return address
+	}
+	dir := os.Getenv("XDG_RUNTIME_DIR")
+	if dir == "" {
+		dir = "/run/user/" + strconv.Itoa(os.Getuid())
+	}
+	if _, err := os.Stat(dir + "/bus"); err != nil {
+		return ""
+	}
+	return "unix:path=" + dir + "/bus"
+}
+
 func newLinuxTray(s TrayState, click func(int32)) (*linuxTray, error) {
-	conn, err := dbus.ConnectSessionBus()
+	address := traySessionBus()
+	if address == "" {
+		return nil, errors.New("dbus: no session bus")
+	}
+	conn, err := dbusConnect(address)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t := &linuxTray{conn: conn, cancel: cancel, click: click, state: s, pixmap: sniPixmap(s.Icon), revision: 1}
+	t := &linuxTray{conn: conn, click: click, state: s, pixmap: sniPixmap(s.Icon), revision: 1,
+		wake: make(chan struct{}, 1), done: make(chan struct{})}
 	ok := false
 	defer func() {
 		if !ok {
 			t.Close()
 		}
 	}()
-	item := &linuxItem{t}
-	menu := &linuxMenu{t}
-	for _, entry := range []struct {
-		path dbus.ObjectPath
-		name string
-		obj  any
-	}{
-		{sniPath, sniIface, item}, {menuPath, menuIface, menu},
-		{sniPath, propsIface, &linuxProps{t, sniIface}}, {menuPath, propsIface, &linuxProps{t, menuIface}},
-		{sniPath, "org.freedesktop.DBus.Introspectable", traySchema(itemSchema)},
-		{menuPath, "org.freedesktop.DBus.Introspectable", traySchema(menuSchema)},
-	} {
-		if err := conn.Export(entry.obj, entry.path, entry.name); err != nil {
-			return nil, err
+	conn.ExportPath(sniPath, map[string]any{sniIface: &linuxItem{t}, propsIface: &linuxProps{t, sniIface},
+		"org.freedesktop.DBus.Introspectable": traySchema(itemSchema)})
+	conn.ExportPath(menuPath, map[string]any{menuIface: &linuxMenu{t}, propsIface: &linuxProps{t, menuIface},
+		"org.freedesktop.DBus.Introspectable": traySchema(menuSchema)})
+	onSignal := func(m *dbusMessage) {
+		switch m.iface + "." + m.member {
+		case "org.freedesktop.DBus.NameOwnerChanged":
+			t.reregister.Store(true)
+		case watcher + ".StatusNotifierHostRegistered", watcher + ".StatusNotifierHostUnregistered":
+			t.recheck.Store(true)
+		default:
+			return
+		}
+		select {
+		case t.wake <- struct{}{}:
+		default:
 		}
 	}
-	signals := make(chan *dbus.Signal, 16)
-	conn.Signal(signals)
-	if err := conn.AddMatchSignal(dbus.WithMatchInterface("org.freedesktop.DBus"),
-		dbus.WithMatchMember("NameOwnerChanged"), dbus.WithMatchArg(0, watcher)); err != nil {
+	conn.onSignal.Store(&onSignal)
+	if err := conn.AddMatch("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + watcher + "'"); err != nil {
 		return nil, err
 	}
-	if err := conn.AddMatchSignal(dbus.WithMatchInterface(watcher), dbus.WithMatchObjectPath(watcherPath)); err != nil {
+	if err := conn.AddMatch("type='signal',path='" + string(watcherPath) + "',interface='" + watcher + "'"); err != nil {
 		return nil, err
 	}
-	t.register(ctx)
+	t.register()
 	ok = true
-	go t.watch(ctx, signals)
+	go t.watch()
 	return t, nil
 }
 
-func (t *linuxTray) register(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	obj := t.conn.Object(watcher, watcherPath)
+func (t *linuxTray) register() {
 	t.available.Store(false)
 	// A leading slash registers this path under the caller's unique bus name.
-	if err := obj.CallWithContext(ctx, watcher+".RegisterStatusNotifierItem", 0, string(sniPath)).Err; err == nil {
-		t.available.Store(t.hasHost(ctx))
+	if _, err := t.conn.call(time.Second, watcher, watcherPath, watcher, "RegisterStatusNotifierItem", 0, string(sniPath)); err == nil {
+		t.available.Store(t.hasHost())
 	}
 }
 
-func (t *linuxTray) hasHost(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	var host dbus.Variant
-	err := t.conn.Object(watcher, watcherPath).CallWithContext(ctx, propsIface+".Get", 0,
-		watcher, "IsStatusNotifierHostRegistered").Store(&host)
-	return err == nil && host.Value() == true
+func (t *linuxTray) hasHost() bool {
+	reply, err := t.conn.call(time.Second, watcher, watcherPath, propsIface, "Get", 0, watcher, "IsStatusNotifierHostRegistered")
+	if err != nil || len(reply) != 1 {
+		return false
+	}
+	host, ok := reply[0].(dbusVariant)
+	return ok && host.value == true
 }
 
-func (t *linuxTray) watch(ctx context.Context, signals <-chan *dbus.Signal) {
+func (t *linuxTray) watch() {
 	defer t.available.Store(false)
 	for {
 		select {
-		case <-ctx.Done():
+		case <-t.done:
 			return
-		case signal, ok := <-signals:
-			if !ok {
-				return
-			}
-			switch signal.Name {
-			case "org.freedesktop.DBus.NameOwnerChanged":
-				t.register(ctx)
-			case watcher + ".StatusNotifierHostRegistered", watcher + ".StatusNotifierHostUnregistered":
-				t.available.Store(t.hasHost(ctx))
-			}
+		case <-t.wake:
+		}
+		if t.reregister.Swap(false) {
+			t.recheck.Store(false)
+			t.register()
+		} else if t.recheck.Swap(false) {
+			t.available.Store(t.hasHost())
 		}
 	}
 }
 
 func (t *linuxTray) Available() bool { return t.available.Load() }
 func (t *linuxTray) Close() {
-	t.cancel()
+	t.closeOnce.Do(func() { close(t.done) })
 	t.conn.Close()
 	t.available.Store(false)
 }
@@ -179,13 +198,13 @@ func (t *linuxTray) Update(s TrayState) error {
 	revision := t.revision
 	t.mu.Unlock()
 	if changedIcon {
-		t.conn.Emit(sniPath, sniIface+".NewIcon")
+		t.conn.Emit(sniPath, sniIface, "NewIcon")
 	}
 	if changedTip {
-		t.conn.Emit(sniPath, sniIface+".NewToolTip")
+		t.conn.Emit(sniPath, sniIface, "NewToolTip")
 	}
 	if changedMenu {
-		t.conn.Emit(menuPath, menuIface+".LayoutUpdated", revision, int32(0))
+		t.conn.Emit(menuPath, menuIface, "LayoutUpdated", revision, int32(0))
 	}
 	return nil
 }
@@ -198,9 +217,9 @@ type linuxProps struct {
 var itemPropertyNames = [...]string{"Category", "Id", "Title", "Status", "WindowId", "IconPixmap", "IconName", "Menu", "ItemIsMenu", "ToolTip"}
 var menuPropertyNames = [...]string{"Version", "TextDirection", "Status", "IconThemePath"}
 
-func (p *linuxProps) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+func (p *linuxProps) GetAll(iface string) (map[string]dbusVariant, *dbusError) {
 	if iface != p.iface {
-		return nil, dbus.NewError("org.freedesktop.DBus.Error.UnknownInterface", []any{iface})
+		return nil, &dbusError{"org.freedesktop.DBus.Error.UnknownInterface", iface}
 	}
 	names := itemPropertyNames[:]
 	if iface == menuIface {
@@ -208,9 +227,9 @@ func (p *linuxProps) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error)
 	}
 	p.t.mu.RLock()
 	defer p.t.mu.RUnlock()
-	out := make(map[string]dbus.Variant, len(names))
+	out := make(map[string]dbusVariant, len(names))
 	for _, name := range names {
-		out[name] = dbus.MakeVariant(p.value(name))
+		out[name] = dbusMakeVariant(p.value(name))
 	}
 	return out, nil
 }
@@ -256,57 +275,57 @@ func (p *linuxProps) value(name string) any {
 	return nil
 }
 
-func variants(values map[string]any) map[string]dbus.Variant {
-	out := make(map[string]dbus.Variant, len(values))
+func variants(values map[string]any) map[string]dbusVariant {
+	out := make(map[string]dbusVariant, len(values))
 	for key, value := range values {
-		out[key] = dbus.MakeVariant(value)
+		out[key] = dbusMakeVariant(value)
 	}
 	return out
 }
 
-func (p *linuxProps) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+func (p *linuxProps) Get(iface, name string) (dbusVariant, *dbusError) {
 	if iface != p.iface {
-		return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.UnknownInterface", []any{iface})
+		return dbusVariant{}, &dbusError{"org.freedesktop.DBus.Error.UnknownInterface", iface}
 	}
 	p.t.mu.RLock()
 	value := p.value(name)
 	p.t.mu.RUnlock()
 	if value != nil {
-		return dbus.MakeVariant(value), nil
+		return dbusMakeVariant(value), nil
 	}
-	return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.UnknownProperty", []any{name})
+	return dbusVariant{}, &dbusError{"org.freedesktop.DBus.Error.UnknownProperty", name}
 }
 
-func (p *linuxProps) Set(_, name string, _ dbus.Variant) *dbus.Error {
-	return dbus.NewError("org.freedesktop.DBus.Error.PropertyReadOnly", []any{name})
+func (p *linuxProps) Set(_, name string, _ dbusVariant) *dbusError {
+	return &dbusError{"org.freedesktop.DBus.Error.PropertyReadOnly", name}
 }
 
 type linuxItem struct{ t *linuxTray }
 
-func (i *linuxItem) Activate(_, _ int32) *dbus.Error        { i.t.click(0); return nil }
-func (*linuxItem) SecondaryActivate(_, _ int32) *dbus.Error { return nil }
-func (*linuxItem) ContextMenu(_, _ int32) *dbus.Error       { return nil }
-func (*linuxItem) Scroll(_ int32, _ string) *dbus.Error     { return nil }
+func (i *linuxItem) Activate(_, _ int32) *dbusError        { i.t.click(0); return nil }
+func (*linuxItem) SecondaryActivate(_, _ int32) *dbusError { return nil }
+func (*linuxItem) ContextMenu(_, _ int32) *dbusError       { return nil }
+func (*linuxItem) Scroll(_ int32, _ string) *dbusError     { return nil }
 
 type linuxMenu struct{ t *linuxTray }
 
 type menuLayout struct {
 	ID         int32
-	Properties map[string]dbus.Variant
-	Children   []dbus.Variant
+	Properties map[string]dbusVariant
+	Children   []dbusVariant
 }
 type menuProperties struct {
 	ID         int32
-	Properties map[string]dbus.Variant
+	Properties map[string]dbusVariant
 }
 type menuEvent struct {
 	ID        int32
 	Event     string
-	Data      dbus.Variant
+	Data      dbusVariant
 	Timestamp uint32
 }
 
-func menuEntry(item MenuItem, names []string) map[string]dbus.Variant {
+func menuEntry(item MenuItem, names []string) map[string]dbusVariant {
 	values := map[string]any{"label": item.Label, "enabled": !item.Disabled, "visible": true}
 	if item.Separator {
 		values["type"] = "separator"
@@ -325,10 +344,10 @@ func menuEntry(item MenuItem, names []string) map[string]dbus.Variant {
 	if len(names) == 0 {
 		return variants(values)
 	}
-	out := make(map[string]dbus.Variant)
+	out := make(map[string]dbusVariant)
 	for _, key := range names {
 		if value, ok := values[key]; ok {
-			out[key] = dbus.MakeVariant(value)
+			out[key] = dbusMakeVariant(value)
 		}
 	}
 	return out
@@ -360,13 +379,13 @@ func buildMenuLayout(item MenuItem, depth int32, names []string) menuLayout {
 	layout := menuLayout{ID: item.ID, Properties: menuEntry(item, names)}
 	if depth != 0 {
 		for _, child := range item.Submenu {
-			layout.Children = append(layout.Children, dbus.MakeVariant(buildMenuLayout(child, depth-1, names)))
+			layout.Children = append(layout.Children, dbusMakeVariant(buildMenuLayout(child, depth-1, names)))
 		}
 	}
 	return layout
 }
 
-func (m *linuxMenu) GetLayout(id, depth int32, names []string) (uint32, menuLayout, *dbus.Error) {
+func (m *linuxMenu) GetLayout(id, depth int32, names []string) (uint32, menuLayout, *dbusError) {
 	item, rev, ok := m.root(id)
 	if !ok {
 		return 0, menuLayout{}, invalidMenuItem()
@@ -374,7 +393,7 @@ func (m *linuxMenu) GetLayout(id, depth int32, names []string) (uint32, menuLayo
 	return rev, buildMenuLayout(item, depth, names), nil
 }
 
-func (m *linuxMenu) GetGroupProperties(ids []int32, names []string) ([]menuProperties, *dbus.Error) {
+func (m *linuxMenu) GetGroupProperties(ids []int32, names []string) ([]menuProperties, *dbusError) {
 	root, _, _ := m.root(0)
 	var props []menuProperties
 	var add func(MenuItem)
@@ -399,16 +418,16 @@ func (m *linuxMenu) GetGroupProperties(ids []int32, names []string) ([]menuPrope
 	return props, nil
 }
 
-func (m *linuxMenu) GetProperty(id int32, name string) (dbus.Variant, *dbus.Error) {
+func (m *linuxMenu) GetProperty(id int32, name string) (dbusVariant, *dbusError) {
 	if item, _, ok := m.root(id); ok {
 		if v, ok := menuEntry(item, []string{name})[name]; ok {
 			return v, nil
 		}
 	}
-	return dbus.Variant{}, invalidMenuItem()
+	return dbusVariant{}, invalidMenuItem()
 }
 
-func (m *linuxMenu) Event(id int32, event string, _ dbus.Variant, _ uint32) *dbus.Error {
+func (m *linuxMenu) Event(id int32, event string, _ dbusVariant, _ uint32) *dbusError {
 	item, _, ok := m.root(id)
 	if !ok {
 		return invalidMenuItem()
@@ -418,7 +437,7 @@ func (m *linuxMenu) Event(id int32, event string, _ dbus.Variant, _ uint32) *dbu
 	}
 	return nil
 }
-func (m *linuxMenu) EventGroup(events []menuEvent) ([]int32, *dbus.Error) {
+func (m *linuxMenu) EventGroup(events []menuEvent) ([]int32, *dbusError) {
 	var failed []int32
 	for _, event := range events {
 		if m.Event(event.ID, event.Event, event.Data, event.Timestamp) != nil {
@@ -427,13 +446,13 @@ func (m *linuxMenu) EventGroup(events []menuEvent) ([]int32, *dbus.Error) {
 	}
 	return failed, nil
 }
-func (m *linuxMenu) AboutToShow(id int32) (bool, *dbus.Error) {
+func (m *linuxMenu) AboutToShow(id int32) (bool, *dbusError) {
 	if _, _, ok := m.root(id); !ok {
 		return false, invalidMenuItem()
 	}
 	return false, nil
 }
-func (m *linuxMenu) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error) {
+func (m *linuxMenu) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbusError) {
 	var failed []int32
 	for _, id := range ids {
 		if _, _, ok := m.root(id); !ok {
@@ -442,6 +461,6 @@ func (m *linuxMenu) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error
 	}
 	return nil, failed, nil
 }
-func invalidMenuItem() *dbus.Error {
-	return dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{"Unknown menu item or property"})
+func invalidMenuItem() *dbusError {
+	return &dbusError{"org.freedesktop.DBus.Error.InvalidArgs", "Unknown menu item or property"}
 }

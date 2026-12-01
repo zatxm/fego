@@ -53,6 +53,7 @@ static void sendEvent(int kind, NSString *text, int mods, long long node) {
          height:(int)height
          stride:(int)stride
          pixels:(const char *)pixels;
+- (int)scrollX:(int)x y:(int)y width:(int)width height:(int)height dy:(int)dy;
 @end
 
 static __weak FegoSurface *surface;
@@ -69,6 +70,10 @@ void fe_wake(void) {
 }
 void fe_upload(int x, int y, int w, int h, int stride, const void *pixels) {
     [surface uploadX:x y:y width:w height:h stride:stride pixels:pixels];
+}
+int fe_scroll(int x, int y, int w, int h, int dy) {
+    FegoSurface *s = surface;
+    return s && s.painting ? [s scrollX:x y:y width:w height:h dy:dy] : 0;
 }
 static CGRect nodeRect(NSDictionary *n, CGFloat scale) {
     NSDictionary *a = n[@"Min"], *z = n[@"Max"];
@@ -232,6 +237,49 @@ static NSUInteger utf16Index(NSString *s, NSUInteger count) {
     }
     if (!self.painting)
         [self setNeedsLayout];
+}
+// Moves the pixels inside a rectangle vertically by dy during a frame. Every
+// overlapped tile must already hold pixels; otherwise nothing moves and the
+// caller repaints. Moved tiles publish new layer contents with the frame.
+- (int)scrollX:(int)x y:(int)y width:(int)width height:(int)height dy:(int)dy {
+    if (dy == 0 || width <= 0 || height <= 0 || x < 0 || y < 0)
+        return 0;
+    int c0 = x / tileSize, c1 = (x + width - 1) / tileSize, r0 = y / tileSize, r1 = (y + height - 1) / tileSize;
+    int cols = c1 - c0 + 1;
+    NSMutableArray<FegoTile *> *grid = [NSMutableArray arrayWithCapacity:(NSUInteger)(cols * (r1 - r0 + 1))];
+    for (int ty = r0; ty <= r1; ty++) {
+        for (int tx = c0; tx <= c1; tx++) {
+            FegoTile *t = self.tiles[@(((long long)ty << 32) | tx)];
+            if (!t || (int)CGBitmapContextGetWidth(t.bitmap) < MIN(tileSize, x + width - tx * tileSize) ||
+                (int)CGBitmapContextGetHeight(t.bitmap) < MIN(tileSize, y + height - ty * tileSize))
+                return 0;
+            [grid addObject:t];
+        }
+    }
+    for (FegoTile *t in grid) {
+        // Release the previous snapshot before mutating the bitmap context.
+        if (!t.dirty) {
+            t.layer.contents = nil;
+            t.dirty = YES;
+            [self.changed addObject:t];
+        }
+    }
+    int first = dy > 0 ? y + dy : y, last = dy > 0 ? y + height : y + height + dy;
+    for (int i = 0; i < last - first; i++) {
+        // Moving down reads rows above each destination; walk bottom-up.
+        int dst = dy > 0 ? last - 1 - i : first + i, src = dst - dy;
+        for (int left = x; left < x + width;) {
+            int tx = left / tileSize, w = MIN(tileSize - left % tileSize, x + width - left);
+            FegoTile *d = grid[(NSUInteger)((dst / tileSize - r0) * cols + tx - c0)];
+            FegoTile *s = grid[(NSUInteger)((src / tileSize - r0) * cols + tx - c0)];
+            char *dp = CGBitmapContextGetData(d.bitmap), *sp = CGBitmapContextGetData(s.bitmap);
+            size_t dpitch = CGBitmapContextGetBytesPerRow(d.bitmap), spitch = CGBitmapContextGetBytesPerRow(s.bitmap);
+            memmove(dp + (dst % tileSize) * dpitch + (left % tileSize) * 4,
+                    sp + (src % tileSize) * spitch + (left % tileSize) * 4, (size_t)w * 4);
+            left += w;
+        }
+    }
+    return 1;
 }
 - (void)apply:(NSDictionary *)s {
     if (s[@"Title"])

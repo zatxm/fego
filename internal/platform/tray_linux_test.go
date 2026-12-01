@@ -35,10 +35,10 @@ func TestTrayDBus(t *testing.T) {
 	}
 	defer host.Close()
 	w := &trayWatcher{requests: make(chan dbus.Sender, 4)}
-	if err := host.Export(w, watcherPath, watcher); err != nil {
+	if err := host.Export(w, dbus.ObjectPath(watcherPath), watcher); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prop.Export(host, watcherPath, prop.Map{watcher: {
+	if _, err := prop.Export(host, dbus.ObjectPath(watcherPath), prop.Map{watcher: {
 		"IsStatusNotifierHostRegistered": {Value: true},
 	}}); err != nil {
 		t.Fatal(err)
@@ -88,15 +88,15 @@ func TestTrayDBus(t *testing.T) {
 		path dbus.ObjectPath
 		name string
 		impl any
-	}{{sniPath, sniIface, &linuxItem{tray}}, {menuPath, menuIface, &linuxMenu{tray}}} {
+	}{{dbus.ObjectPath(sniPath), sniIface, &linuxItem{tray}}, {dbus.ObjectPath(menuPath), menuIface, &linuxMenu{tray}}} {
 		object := host.Object(destination, endpoint.path)
 		node, err := introspect.Call(object)
 		if err != nil || node.Name != string(endpoint.path) || len(node.Interfaces) != 4 {
 			t.Fatalf("introspection for %s: %v, %v", endpoint.path, node, err)
 		}
 		methods := map[string][]introspect.Method{
-			endpoint.name:                  introspect.Methods(endpoint.impl),
-			propsIface:                     introspect.Methods(&linuxProps{}),
+			endpoint.name:                  trayMethods(endpoint.impl),
+			propsIface:                     trayMethods(&linuxProps{}),
 			introspect.IntrospectData.Name: introspect.IntrospectData.Methods,
 			introspect.PeerData.Name:       introspect.PeerData.Methods,
 		}
@@ -124,9 +124,13 @@ func TestTrayDBus(t *testing.T) {
 			}
 		}
 	}
-	menu := host.Object(destination, menuPath)
+	menu := host.Object(destination, dbus.ObjectPath(menuPath))
 	var rev uint32
-	var layout menuLayout
+	var layout struct {
+		ID         int32
+		Properties map[string]dbus.Variant
+		Children   []dbus.Variant
+	}
 	if err := atspiTestCall(t, menu, menuIface+".GetLayout", int32(0), int32(-1), []string{}).Store(&rev, &layout); err != nil || rev != 1 || len(layout.Children) != 2 {
 		t.Fatalf("unexpected menu layout: rev=%d layout=%+v err=%v", rev, layout, err)
 	}
@@ -138,6 +142,22 @@ func TestTrayDBus(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("menu click was not delivered")
+	}
+	// Struct arrays reach typed method parameters.
+	type event struct {
+		ID        int32
+		Event     string
+		Data      dbus.Variant
+		Timestamp uint32
+	}
+	atspiTestCall(t, menu, menuIface+".EventGroup", []event{{1, "hovered", dbus.MakeVariant(""), 0}, {1, "clicked", dbus.MakeVariant(int32(0)), 7}})
+	select {
+	case id := <-click:
+		if id != 1 {
+			t.Fatalf("grouped click ID = %d", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("grouped menu click was not delivered")
 	}
 	state.Menu = []MenuItem{{ID: 4, Label: "Öffnen"}}
 	if err := tray.Update(state); err != nil {
@@ -162,8 +182,30 @@ func BenchmarkTrayGetTitle(b *testing.B) {
 	p := &linuxProps{&linuxTray{state: TrayState{Title: "Fego"}}, sniIface}
 	b.ReportAllocs()
 	for b.Loop() {
-		if value, err := p.Get(sniIface, "Title"); err != nil || value.Value() != "Fego" {
+		if value, err := p.Get(sniIface, "Title"); err != nil || value.value != "Fego" {
 			b.Fatal(value, err)
 		}
 	}
+}
+
+// trayMethods lists the D-Bus signatures the built-in dispatcher serves for obj.
+func trayMethods(obj any) []introspect.Method {
+	var methods []introspect.Method
+	t := reflect.TypeOf(obj)
+	for i := range t.NumMethod() {
+		m := t.Method(i)
+		method := introspect.Method{Name: m.Name}
+		for j := 1; j < m.Type.NumIn(); j++ {
+			if p := m.Type.In(j); p != dbusMessageType {
+				method.Args = append(method.Args, introspect.Arg{Type: dbusSignatureOf(p), Direction: "in"})
+			}
+		}
+		for j := range m.Type.NumOut() {
+			if p := m.Type.Out(j); p != dbusErrorType {
+				method.Args = append(method.Args, introspect.Arg{Type: dbusSignatureOf(p), Direction: "out"})
+			}
+		}
+		methods = append(methods, method)
+	}
+	return methods
 }

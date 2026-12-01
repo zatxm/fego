@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -35,7 +36,7 @@ const (
 
 type source struct {
 	font  *sfnt.Font
-	file  *os.File
+	file  io.Closer
 	name  string
 	index int
 }
@@ -878,11 +879,11 @@ func (s *System) openCandidates(candidates []candidate) *source {
 				return src
 			}
 		}
-		f, err := os.Open(c.path)
+		r, f, err := openFontFile(c.path)
 		if err != nil {
 			continue
 		}
-		collection, err := sfnt.ParseCollectionReaderAt(f)
+		collection, err := sfnt.ParseCollectionReaderAt(r)
 		if err != nil || c.index >= collection.NumFonts() {
 			f.Close()
 			continue

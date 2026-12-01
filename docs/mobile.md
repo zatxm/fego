@@ -4,6 +4,8 @@ Use `fego.Run` from a Go main package. The operating system owns the window size
 
 Android draws changed regions into reusable bitmap tiles on a native Canvas. iOS updates the affected Core Animation layers. Fego rasterizes widgets in bands and schedules frames when work arrives. Platform composition is automatic.
 
+Scrolling lists, tables and trees reuse the pixels already on screen and paint only the newly exposed strip. Android keeps the scrolled area in a translated layer, so the GPU reuses its textures while a finger drags, and returns the layer's pixels to the regular tiles about a second after scrolling stops. iOS moves the pixels inside its tiles.
+
 ## Android
 
 Install Go, a JDK with `javac`, SDK Platform 36, Android SDK Build Tools with 16 KB zip alignment support, and an Android NDK. Set `ANDROID_HOME` and `JAVA_HOME`. The helper also uses Bash, Python 3 and zip. Run it from the Go module containing the application's main package.

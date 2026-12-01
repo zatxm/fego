@@ -65,7 +65,18 @@ func (v *view) scrollRows(e *Element, next float32) {
 		return
 	}
 	delta := (old - next) * v.scale
-	if math.IsNaN(float64(delta)) || math.IsInf(float64(delta), 0) || delta != float32(math.Round(float64(delta))) {
+	if e.rowCount() > 0 {
+		// Rows move by whole device pixels within one anchor's frame.
+		a0, o0 := e.rowFrame(old, v.scale)
+		a1, o1 := e.rowFrame(next, v.scale)
+		if a0 != a1 || math.IsNaN(float64(next)) || math.IsInf(float64(next), 0) {
+			return
+		}
+		delta = float32(o0 - o1)
+	} else if frac, _ := math.Frexp(float64(v.scale)); frac != .5 || math.IsNaN(float64(delta)) || math.IsInf(float64(delta), 0) || delta != float32(math.Round(float64(delta))) {
+		// Other content scrolls by logical coordinates. Only a power-of-two
+		// scale maps an exact logical shift to an exact device shift; at other
+		// scales glyphs near a half pixel can round differently after a copy.
 		return
 	}
 	// Keep rounded edges, fixed headers and the scrollbar out of the copied area.
