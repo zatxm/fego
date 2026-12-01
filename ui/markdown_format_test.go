@@ -50,3 +50,24 @@ func TestMarkdownFormatPreview(t *testing.T) {
 		t.Fatal("invalid rich preview")
 	}
 }
+
+func TestMarkdownPreviewRetainsVisiblePrefix(t *testing.T) {
+	source := strings.Repeat("line of text\n", 12000)
+	p := MarkdownPreview(source, nil)
+	v := NewTester(p.Element, 300, 220)
+	defer v.Close()
+	first := p.list.rows[0]
+	if first == nil || len(p.list.rows) > 30 {
+		t.Fatal("preview eagerly mounted offscreen blocks")
+	}
+	p.SetMarkdown(source + "**last**")
+	v.Step()
+	if first != p.list.rows[0] || len(p.list.rows) > 30 {
+		t.Fatal("append rebuilt the visible prefix")
+	}
+	p.SetMarkdown("short")
+	v.Step()
+	if len(p.blocks) != 1 || p.list.rows[0] == first || cap(p.blocks) > 100 {
+		t.Fatal("preview kept obsolete blocks")
+	}
+}

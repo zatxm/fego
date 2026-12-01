@@ -537,25 +537,66 @@ func (v *view) sourceKey(e *Element, ev fego.Event) bool {
 	return false
 }
 
+// MarkdownPreviewView keeps only visible blocks mounted. SetMarkdown can update
+// a live preview without losing its scroll position or rebuilding an unchanged prefix.
+type MarkdownPreviewView struct {
+	*Element
+	list   *VirtualListView
+	blocks []markdownBlock
+	source string
+}
+
+func MarkdownPreview(source string, onLink func(string)) *MarkdownPreviewView {
+	p := &MarkdownPreviewView{}
+	p.list = VirtualList(VirtualListOptions{EstimatedHeight: 30, Selectable: func(int) bool { return false }}, func(i int) *Element {
+		return Box(p.blocks[i].element(onLink, true).FillWidth()).Padding(3, 6, 3, 0).FillWidth()
+	})
+	p.Element = p.list.Element
+	p.SetMarkdown(source)
+	return p
+}
+
+func (p *MarkdownPreviewView) SetMarkdown(source string) {
+	if source == p.source {
+		return
+	}
+	p.source = source
+	i, first := 0, len(p.blocks)
+	markdownBlocks(source, func(b markdownBlock) {
+		if i == len(p.blocks) {
+			p.blocks = append(p.blocks, b)
+		} else {
+			if p.blocks[i] != b {
+				first = min(first, i)
+			}
+			// Drop references into older revisions even when the text is equal.
+			p.blocks[i] = b
+		}
+		i++
+	})
+	clear(p.blocks[i:])
+	p.blocks = p.blocks[:i]
+	if i < cap(p.blocks)/4 {
+		p.blocks = slices.Clone(p.blocks)
+	}
+	p.list.SetCount(i, false)
+	p.list.RefreshFrom(min(first, i))
+}
+
 // MarkdownEditor pairs an editable document with its rendered preview. The
 // preview refreshes when selected so typing does not rebuild the document.
 func MarkdownEditor(source string, onLink func(string)) *Element {
 	editor := Editor(source)
-	var preview *Element
-	var rendered string
+	var preview *MarkdownPreviewView
 	body := Column(editor.Element.Grow(1)).Grow(1)
 	mode := Segmented([]string{"Edit", "Preview"}, 0).OnSelect(func(selected int) {
 		if selected == 1 {
-			if next := editor.Text(); preview == nil || next != rendered {
-				rendered = next
-				var blocks []markdownBlock
-				markdownBlocks(rendered, func(block markdownBlock) { blocks = append(blocks, block) })
-				list := VirtualList(VirtualListOptions{Count: len(blocks), EstimatedHeight: 30}, func(i int) *Element {
-					return blocks[i].element(onLink, false)
-				})
-				preview = list.Element.Grow(1)
+			if preview == nil {
+				preview = MarkdownPreview(editor.Text(), onLink)
+			} else {
+				preview.SetMarkdown(editor.Text())
 			}
-			body.Children(preview)
+			body.Children(preview.Element.Grow(1))
 		} else {
 			body.Children(editor.Element)
 		}

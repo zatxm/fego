@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- 多行输入框和代码编辑器支持Markdown格式操作，保留选区和撤销。Markdown预览新增斜体、引用、任务列表和表格。
+- 多行输入框和代码编辑器支持Markdown格式操作，保留选区和撤销。Markdown预览新增斜体、引用、任务列表和表格。可用MarkdownPreview按需加载可见段落。
 
 - 新增`ui.WrappedMarkdown`，在窄面板中自动换行，并保留行内样式与链接。流式追加到`WrappedText`时复用已排好的行。
 
