@@ -153,7 +153,7 @@ func TestMenuBreadcrumbsAndDialog(t *testing.T) {
 }
 
 func TestMarkdownSpansMatchInlineExpression(t *testing.T) {
-	inline := regexp.MustCompile("\\*\\*([^*\n]+)\\*\\*|`([^`\n]+)`|\\[([^\\]\n]+)\\]\\(([^)\n]*)\\)")
+	inline := regexp.MustCompile("\\*\\*([^*\n]+)\\*\\*|`([^`\n]+)`|\\[([^\\]\n]+)\\]\\(([^)\n]*)\\)|\\*([^*\n]+)\\*")
 	pieces := []string{"*", "**", "`", "[", "]", "(", ")", "](", "\n", "a", "中", "x y", "https://e.com", "\xff"}
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 50000 {
@@ -169,6 +169,8 @@ func TestMarkdownSpansMatchInlineExpression(t *testing.T) {
 				body = m[4:6]
 			} else if m[6] >= 0 {
 				body = m[6:8]
+			} else if m[10] >= 0 {
+				body = m[10:12]
 			}
 			want = append(want, fmt.Sprint(m[0], m[1], text[body[0]:body[1]]))
 		}
@@ -205,7 +207,7 @@ func TestMarkdownLiteralHTMLAndSafeLinks(t *testing.T) {
 			}
 		}
 	}
-	malformed := strings.Repeat("[a*", 20000)
+	malformed := strings.Repeat("[a", 20000)
 	got := markdownSpans(malformed)
 	if len(got) != 1 || got[0].Text != malformed {
 		t.Fatal("malformed text changed")

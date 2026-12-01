@@ -367,10 +367,11 @@ func Canvas(width, height float32, draw func(*Painter)) *Element {
 }
 
 type Span struct {
-	Text  string
-	Color Color
-	Bold  bool
-	Link  string
+	Text   string
+	Color  Color
+	Bold   bool
+	Link   string
+	Italic bool
 }
 
 func RichText(spans ...Span) *Element {

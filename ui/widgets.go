@@ -278,7 +278,7 @@ func Dialog(title string, content *Element, actions ...*Element) *Element {
 	return panel
 }
 
-// Markdown renders headings, lists, fenced code, bold text, inline code and
+// Markdown renders headings, tables, quotes, lists, fenced and inline code, emphasis and
 // links. HTML stays literal text. Links invoke onLink only; they never open
 // a browser or execute a command. Only http, https and mailto are actionable.
 func Markdown(source string, onLink func(string)) *Element {
@@ -311,8 +311,8 @@ func (b markdownBlock) element(onLink func(string), wrap bool) *Element {
 	switch b.kind {
 	case 'c':
 		return Card(label(b.text).FontSize(13)).Padding(12).Radius(8)
-	case 'h':
-		return label(b.text).FontSize(float32(30 - b.depth*2)).Bold()
+	case 't':
+		return markdownTable(b.text)
 	case 's':
 		return Separator()
 	case ' ':
@@ -325,6 +325,9 @@ func (b markdownBlock) element(onLink func(string), wrap bool) *Element {
 	if onLink != nil {
 		text.OnLink(onLink)
 	}
+	if b.kind == 'h' {
+		return text.FontSize(float32(30 - b.depth*2)).Bold()
+	}
 	if b.prefix != "" {
 		return Row(Text(b.prefix).Width(24), text.Grow(1)).AlignItems(Start)
 	}
@@ -334,13 +337,20 @@ func (b markdownBlock) element(onLink func(string), wrap bool) *Element {
 // markdownBlocks scans line boundaries once. The preview attaches only visible
 // blocks through VirtualList, while Markdown keeps its ordinary element tree.
 func markdownBlocks(source string, emit func(markdownBlock)) {
-	codeStart := -1
+	codeStart, tableStart := -1, -1
 	offset := 0
 	for line := range strings.SplitSeq(source, "\n") {
 		start := offset
 		offset += len(line) + 1
 		line = strings.TrimSuffix(line, "\r")
 		trimmed := strings.TrimSpace(line)
+		if tableStart >= 0 {
+			if strings.HasPrefix(trimmed, "|") {
+				continue
+			}
+			emit(markdownBlock{kind: 't', text: strings.TrimSpace(source[tableStart:start])})
+			tableStart = -1
+		}
 		if strings.HasPrefix(trimmed, "```") {
 			if codeStart >= 0 {
 				end := start
@@ -357,6 +367,13 @@ func markdownBlocks(source string, emit func(markdownBlock)) {
 		}
 		if codeStart >= 0 {
 			continue
+		}
+		if strings.HasPrefix(trimmed, "|") && offset < len(source) {
+			next, _, _ := strings.Cut(source[offset:], "\n")
+			if isTableDivider(next) {
+				tableStart = start
+				continue
+			}
 		}
 		if trimmed == "" {
 			emit(markdownBlock{kind: ' '})
@@ -375,7 +392,13 @@ func markdownBlocks(source string, emit func(markdownBlock)) {
 			continue
 		}
 		prefix, body := "", trimmed
-		if strings.HasPrefix(body, "- ") || strings.HasPrefix(body, "* ") || strings.HasPrefix(body, "+ ") {
+		if rest, ok := strings.CutPrefix(body, "> "); ok {
+			prefix, body = "│", rest
+		} else if rest, ok := strings.CutPrefix(body, "- [ ] "); ok {
+			prefix, body = "☐", rest
+		} else if len(body) >= 6 && strings.EqualFold(body[:6], "- [x] ") {
+			prefix, body = "☑", body[6:]
+		} else if strings.HasPrefix(body, "- ") || strings.HasPrefix(body, "* ") || strings.HasPrefix(body, "+ ") {
 			prefix, body = "•", body[2:]
 		} else if at := strings.Index(body, ". "); at > 0 {
 			if _, err := strconv.ParseUint(body[:at], 10, 32); err == nil {
@@ -383,6 +406,9 @@ func markdownBlocks(source string, emit func(markdownBlock)) {
 			}
 		}
 		emit(markdownBlock{text: body, prefix: prefix})
+	}
+	if tableStart >= 0 {
+		emit(markdownBlock{kind: 't', text: strings.TrimSpace(source[tableStart:])})
 	}
 	if codeStart >= 0 {
 		code := strings.ReplaceAll(source[codeStart:], "\r\n", "\n")
@@ -412,10 +438,10 @@ func markdownSpans(text string) []Span {
 	return spans
 }
 
-// markdownScanner finds **bold**, `code` and [label](target) with regexp's
+// markdownScanner finds emphasis, inline code and links with
 // leftmost-first results. Each form ends at its delimiter or a newline; caching
 // the next delimiter keeps delimiter-heavy malformed input linear in size.
-type markdownScanner struct{ star, tick, bracket, paren int }
+type markdownScanner struct{ star, underscore, tick, bracket, paren int }
 
 func (m *markdownScanner) match(text string, i int) (int, Span, bool) {
 	switch text[i] {
@@ -426,6 +452,16 @@ func (m *markdownScanner) match(text string, i int) (int, Span, bool) {
 				return c + 2, Span{Text: text[i+2 : c], Bold: true}, true
 			}
 		}
+		if i+1 < len(text) && text[i+1] != '*' {
+			if end := nextDelimiter(text, i+1, &m.star, "*\n"); end > i+1 && end < len(text) && text[end] == '*' {
+				return end + 1, Span{Text: text[i+1 : end], Italic: true}, true
+			}
+		}
+	case '_':
+		if end := nextDelimiter(text, i+1, &m.underscore, "_\n"); end > i+1 && end < len(text) && text[end] == '_' && (i == 0 || !asciiWord(text[i-1])) && (end+1 == len(text) || !asciiWord(text[end+1])) {
+			return end + 1, Span{Text: text[i+1 : end], Italic: true}, true
+		}
+
 	case '`':
 		c := nextDelimiter(text, i+1, &m.tick, "`\n")
 		if c > i+1 && c < len(text) && text[c] == '`' {
@@ -461,4 +497,56 @@ func nextDelimiter(text string, from int, cached *int, chars string) int {
 		}
 	}
 	return *cached
+}
+
+func asciiWord(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+func isTableDivider(line string) bool {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "|") {
+		return false
+	}
+	for cell := range strings.SplitSeq(strings.Trim(strings.TrimSpace(line), "|"), "|") {
+		dashes := strings.Trim(strings.TrimSpace(cell), ":")
+		if len(dashes) < 3 || strings.Trim(dashes, "-") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func tableCells(line string) []string {
+	line = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(line), "|"), "|")
+	var cells []string
+	start := 0
+	for i := 0; i < len(line); i++ {
+		if line[i] == '\\' && i+1 < len(line) && line[i+1] == '|' {
+			i++
+			continue
+		}
+		if line[i] == '|' {
+			cells = append(cells, strings.TrimSpace(strings.ReplaceAll(line[start:i], "\\|", "|")))
+			start = i + 1
+		}
+	}
+	return append(cells, strings.TrimSpace(strings.ReplaceAll(line[start:], "\\|", "|")))
+}
+
+func markdownTable(source string) *Element {
+	header, rest, _ := strings.Cut(source, "\n")
+	_, rest, hasRows := strings.Cut(rest, "\n")
+	var columns []ColumnDef
+	for _, name := range tableCells(header) {
+		columns = append(columns, ColumnDef{Title: name})
+	}
+	var rows [][]string
+	if hasRows {
+		for line := range strings.SplitSeq(rest, "\n") {
+			rows = append(rows, tableCells(line))
+		}
+	}
+	table := Table(columns, rows)
+	return table.Height(table.headerHeight() + table.rowHeight()*float32(min(8, len(rows)))).FillWidth()
 }

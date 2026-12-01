@@ -299,11 +299,15 @@ func (p *Painter) UseMonospace() {
 }
 
 func (p *Painter) Label(s string, x, y, size float32, c Color, bold bool) {
+	p.drawLabel(s, x, y, size, c, bold, false)
+}
+
+func (p *Painter) drawLabel(s string, x, y, size float32, c Color, bold, italic bool) {
 	// Widget colors are straight alpha; image/draw text expects premultiplied ink.
 	a := uint32(c.A)
 	ink := color.RGBA{uint8(uint32(c.R) * a / 255), uint8(uint32(c.G) * a / 255), uint8(uint32(c.B) * a / 255), c.A}
 	under := color.RGBA{p.solidColor.R, p.solidColor.G, p.solidColor.B, 255}
-	p.text.DrawOn(p.dst, p.clip, s, (x+p.originX)*p.scale, (y+p.originY)*p.scale, size*p.scale, ink, bold, p.solid, under)
+	p.text.DrawStyled(p.dst, p.clip, s, (x+p.originX)*p.scale, (y+p.originY)*p.scale, size*p.scale, ink, bold, italic, p.solid, under)
 	p.solid = image.Rectangle{}
 }
 
@@ -556,7 +560,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			if sp.Link != "" {
 				c = t.Accent
 			}
-			p.Label(text, x, y, font, c, sp.Bold || s.bold)
+			p.drawLabel(text, x, y, font, c, sp.Bold || s.bold, sp.Italic)
 		}
 		if rw := e.richWrap; rw != nil {
 			for _, run := range rw.runs[rw.firstAt(e.clip.Y-r.Y):] {

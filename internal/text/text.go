@@ -349,6 +349,12 @@ func (s *System) Draw(dst *image.RGBA, clip image.Rectangle, text string, x, y, 
 // throughout that rectangle. Glyphs fully inside it, not overlapping earlier
 // glyphs of this text, are copied from blended sprites with identical pixels.
 func (s *System) DrawOn(dst *image.RGBA, clip image.Rectangle, text string, x, y, size float32, ink color.RGBA, bold bool, solid image.Rectangle, under color.RGBA) {
+	s.DrawStyled(dst, clip, text, x, y, size, ink, bold, false, solid, under)
+}
+
+// DrawStyled draws oblique spans by shearing cached glyph masks around the baseline.
+// This preserves advances and avoids a second glyph cache for Markdown emphasis.
+func (s *System) DrawStyled(dst *image.RGBA, clip image.Rectangle, text string, x, y, size float32, ink color.RGBA, bold, italic bool, solid image.Rectangle, under color.RGBA) {
 	q := fontSize(size)
 	clip = clip.Intersect(dst.Bounds())
 	if q == 0 || clip.Empty() || ink.A == 0 || !finite(x) || !finite(y) {
@@ -388,6 +394,16 @@ func (s *System) DrawOn(dst *image.RGBA, clip image.Rectangle, text string, x, y
 			continue
 		}
 		r := g.mask.Rect.Add(image.Pt(int(math.Round(float64(gx))), int(math.Round(float64(gy)))))
+		if italic {
+			for row := max(r.Min.Y, clip.Min.Y); row < min(r.Max.Y, clip.Max.Y); row++ {
+				dx := int(math.Round((float64(gy) - float64(row)) * 0.20))
+				band := image.Rect(r.Min.X+dx, row, r.Max.X+dx, row+1).Intersect(clip)
+				if !band.Empty() {
+					s.drawGlyph(dst, band, g.mask, image.Pt(band.Min.X-dx-r.Min.X, row-r.Min.Y).Add(g.mask.Rect.Min))
+				}
+			}
+			continue
+		}
 		visible := r.Intersect(clip)
 		if visible.Empty() {
 			continue
