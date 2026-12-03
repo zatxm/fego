@@ -69,6 +69,8 @@ func TestDoubleClickSelectsOnlySingleLineInput(t *testing.T) {
 		{"multiline", TextArea(value).FillWidth(), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			clicks := 0
+			test.field.OnClick(func() { clicks++ })
 			tester := NewTester(Column(test.field).Fill(), 230, 160)
 			defer tester.Close()
 			x, y := test.field.rect.X+16, test.field.rect.Y+12
@@ -77,6 +79,9 @@ func TestDoubleClickSelectsOnlySingleLineInput(t *testing.T) {
 				t.Fatal("one click unexpectedly selected text")
 			}
 			tester.Click(x, y)
+			if clicks != 2 {
+				t.Fatalf("received %d click callbacks, want 2", clicks)
+			}
 			tester.Send(fego.Event{Kind: fego.KeyDown, Key: "c", Control: true})
 			if got := tester.Clipboard(); (got == value) != test.all {
 				t.Fatalf("double-click copied %q", got)

@@ -13,10 +13,11 @@ import (
 )
 
 type inputClick struct {
-	field    *Element
-	at       time.Time
-	x, y     float32
-	released bool
+	field     *Element
+	at        time.Time
+	x, y      float32
+	released  bool
+	selectAll bool
 }
 
 func (click inputClick) near(x, y float32) bool {
@@ -24,18 +25,15 @@ func (click inputClick) near(x, y float32) bool {
 	return dx*dx+dy*dy <= 36
 }
 
-func (v *view) doubleClickInput(e *Element, x, y float32, extend bool) bool {
+func (v *view) trackInputClick(e *Element, x, y float32, extend bool) {
 	if e.multiline || extend {
 		v.inputClick = inputClick{}
-		return false
+		return
 	}
 	previous := v.inputClick
-	if previous.field == e && previous.released && previous.near(x, y) && time.Since(previous.at) <= 450*time.Millisecond {
-		v.inputClick = inputClick{}
-		return true
-	}
-	v.inputClick = inputClick{field: e, at: time.Now(), x: x, y: y}
-	return false
+	now := time.Now()
+	double := previous.field == e && previous.released && previous.near(x, y) && now.Sub(previous.at) <= 450*time.Millisecond
+	v.inputClick = inputClick{field: e, at: now, x: x, y: y, selectAll: double}
 }
 
 func (v *view) forget(subtree *Element) {
@@ -304,11 +302,8 @@ func (v *view) input(ev fego.Event) {
 				}
 			}
 			if e.kind == kInput || e.kind == kEditor {
-				if e.kind == kInput && v.doubleClickInput(e, x, y, ev.Shift) {
-					e.own().anchor, e.cursor = 0, utf8.RuneCountInString(e.text)
-					v.pressed = nil
-					v.invalidate(e, false)
-					return
+				if e.kind == kInput {
+					v.trackInputClick(e, x, y, ev.Shift)
 				}
 				e.own().cursor = v.textPosition(e, x, y)
 				if !ev.Shift {
@@ -374,6 +369,11 @@ func (v *view) input(ev fego.Event) {
 				}
 			}
 			if e == hit(root, x, y) {
+				if click := v.inputClick; click.field == e && click.released && click.selectAll {
+					e.own().anchor, e.cursor = 0, utf8.RuneCountInString(e.text)
+					v.inputClick = inputClick{}
+					v.invalidate(e, false)
+				}
 				v.activate(e, x, y)
 			}
 		}
