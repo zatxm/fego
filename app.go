@@ -4,6 +4,7 @@ package fego
 import (
 	"errors"
 	"image"
+	"image/color"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ const (
 	Close         = platform.Close
 	AccessAction  = platform.AccessAction
 	PointerCancel = platform.PointerCancel
+	TextPreedit   = platform.TextPreedit
 	TextEdit      = platform.TextEdit
 	TextSelection = platform.TextSelection
 )
@@ -59,7 +61,7 @@ type WindowOptions struct {
 	MinWidth, MinHeight int // minimum desktop content size in logical pixels; zero leaves that axis unconstrained
 	Content             Content
 	GPU                 bool        // opt in to hardware presentation when available
-	X11Render           bool        // use the X server for GPU presentation on Linux; custom GLSL requires OpenGL
+	X11Render           bool        // X11 only: use the X server for GPU presentation without custom GLSL
 	Icon                image.Image // overrides the application icon
 	TitleBarIcon        image.Image // optional title-bar accessory on macOS
 }
@@ -106,6 +108,16 @@ func (a *Application) SetOptions(o AppOptions) error {
 
 // App is the default application. Run must be called from main.
 var App = NewApp()
+
+// Platform reports the selected Linux window system after startup.
+func (a *Application) Platform() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if backend, ok := a.backend.(interface{ Backend() string }); ok {
+		return backend.Backend()
+	}
+	return runtime.GOOS
+}
 
 func (a *Application) WhenReady(fn func()) { a.ready = append(a.ready, fn) }
 
@@ -297,6 +309,10 @@ func (w *Window) event(e Event) {
 		}
 		return
 	}
+	if e.Kind == platform.PresentReady {
+		w.Invalidate()
+		return
+	}
 	if w.view != nil {
 		w.view.Event(e)
 	}
@@ -365,11 +381,57 @@ func (w *Window) SetFragmentShader(source string) error {
 
 func (w *Window) Size() (int, int, float32) { return w.width, w.height, w.scale }
 func (w *Window) Present(img *image.RGBA, damage []image.Rectangle) {
-	if w.closed {
+	if !w.PresentationReady() {
 		return
 	}
 	w.native.Present(img, damage)
 	w.presented()
+}
+
+// ClientDecorations reports whether Fego draws this window's decorations.
+func (w *Window) ClientDecorations() bool {
+	if n, ok := w.native.(interface{ ClientDecorations() bool }); ok && !w.closed {
+		return n.ClientDecorations()
+	}
+	return false
+}
+
+// SetDecorationColors applies the content theme to client-rendered window decorations.
+func (w *Window) SetDecorationColors(surface, text, muted, border, hover color.RGBA) {
+	if host, ok := w.native.(interface {
+		SetDecorationColors(color.RGBA, color.RGBA, color.RGBA, color.RGBA, color.RGBA)
+	}); ok && !w.closed {
+		host.SetDecorationColors(surface, text, muted, border, hover)
+	}
+}
+
+// PresentationReady allows frame-paced hosts to defer painting without discarding damage.
+func (w *Window) PresentationReady() bool {
+	if w.closed {
+		return false
+	}
+	if native, ok := w.native.(interface{ PresentationReady() bool }); ok {
+		return native.PresentationReady()
+	}
+	return true
+}
+
+// PresentDirect paints damaged regions into a borrowed native buffer when available.
+func (w *Window) PresentDirect(damage []image.Rectangle, paint func(*image.RGBA, image.Rectangle)) bool {
+	native, ok := w.native.(interface {
+		PresentDirect([]image.Rectangle, func(*image.RGBA, image.Rectangle)) bool
+	})
+	if !ok || w.closed {
+		return false
+	}
+	if gpu, ok := w.native.(platform.Graphics); ok && gpu.GPUActive() {
+		return false
+	}
+	if !native.PresentDirect(damage, paint) {
+		return false
+	}
+	w.presented()
+	return true
 }
 
 // RetainsPixels reports whether PresentRegion is available. Such windows keep
@@ -387,7 +449,7 @@ func (w *Window) RetainsPixels() bool {
 // optional host method, called on the UI thread when RetainsPixels is true;
 // img is borrowed for the call and must not be retained.
 func (w *Window) PresentRegion(img *image.RGBA) {
-	if w.closed {
+	if !w.PresentationReady() {
 		return
 	}
 	if native, ok := w.native.(platform.GPURegionPresenter); ok && native.GPUActive() {
@@ -402,7 +464,7 @@ func (w *Window) PresentRegion(img *image.RGBA) {
 
 // PresentRegions groups borrowed device-pixel regions into one displayed frame.
 func (w *Window) PresentRegions(paint func(func(*image.RGBA))) {
-	if w.closed {
+	if !w.PresentationReady() {
 		return
 	}
 	if native, ok := w.native.(platform.GPURegionPresenter); ok && native.GPUActive() {

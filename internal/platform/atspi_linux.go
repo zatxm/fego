@@ -50,31 +50,33 @@ func atspiStateOf(n AccessNode) atspiNodeState {
 }
 
 type atspiTree struct {
-	nodes     []atspiNodeMeta
-	text      []atspiNodeText
-	bounds    []image.Rectangle
-	states    []atspiNodeState
-	positions map[uint64]int
-	children  map[uint64][]uint64
-	order     []uint64
-	index     map[uint64]int32
-	origin    image.Point
+	nodes            []atspiNodeMeta
+	text             []atspiNodeText
+	bounds           []image.Rectangle
+	states           []atspiNodeState
+	positions        map[uint64]int
+	children         map[uint64][]uint64
+	order            []uint64
+	index            map[uint64]int32
+	localCoordinates bool
+	origin           image.Point
 }
 
 type atspiSubscriptions struct{ events map[string]bool }
 
 type atspiBridge struct {
-	conn      *dbusConn
-	stop      chan struct{}
-	name      string
-	tree      atomic.Pointer[atspiTree]
-	desktop   atomic.Pointer[atspiRef]
-	appID     atomic.Int32
-	listeners atomic.Pointer[atspiSubscriptions]
-	mu        sync.Mutex
-	queue     []Event
-	closed    bool
-	wake      func()
+	conn             *dbusConn
+	stop             chan struct{}
+	name             string
+	tree             atomic.Pointer[atspiTree]
+	desktop          atomic.Pointer[atspiRef]
+	appID            atomic.Int32
+	listeners        atomic.Pointer[atspiSubscriptions]
+	mu               sync.Mutex
+	queue            []Event
+	closed           bool
+	localCoordinates bool
+	wake             func()
 	// Without event listeners, frames only replace pending nodes; queries
 	// publish them on demand instead of rebuilding a snapshot every frame.
 	publishMu sync.Mutex
@@ -115,11 +117,15 @@ func atspiAddress() string {
 }
 
 func newATSPI(address, title string, bounds image.Rectangle, wake func()) (*atspiBridge, error) {
+	return newATSPIWithCoordinates(address, title, bounds, wake, false)
+}
+
+func newATSPIWithCoordinates(address, title string, bounds image.Rectangle, wake func(), local bool) (*atspiBridge, error) {
 	c, err := dbusConnect(address)
 	if err != nil {
 		return nil, err
 	}
-	a := &atspiBridge{conn: c, name: c.name, wake: wake, stop: make(chan struct{})}
+	a := &atspiBridge{conn: c, name: c.name, wake: wake, localCoordinates: local, stop: make(chan struct{})}
 	a.update(title, bounds, image.Point{}, nil)
 	objects := a.objects()
 	objects["org.freedesktop.DBus.Introspectable"] = atspiIntrospection{a}
@@ -378,7 +384,7 @@ func (a *atspiBridge) update(title string, bounds image.Rectangle, origin image.
 	if stable && old.origin == origin && !textChanged && !boundsChanged && !stateChanged && !metadataChanged {
 		return
 	}
-	t := &atspiTree{origin: origin}
+	t := &atspiTree{origin: origin, localCoordinates: a.localCoordinates}
 	if stable {
 		// Published topology is immutable, so readers can share it across snapshots.
 		t.positions, t.children, t.index, t.order = old.positions, old.children, old.index, old.order
@@ -736,6 +742,9 @@ func atspiBounds(t *atspiTree, n AccessNode, coord uint32) (image.Rectangle, *db
 	r := n.Bounds
 	switch coord {
 	case 0:
+		if t.localCoordinates {
+			return image.Rectangle{Max: r.Size()}, nil
+		}
 		r = r.Add(t.origin)
 	case 1:
 	case 2:
@@ -763,6 +772,9 @@ func (o atspiComponent) GetSize(m *dbusMessage) (int32, int32, *dbusError) {
 	return r.Width, r.Height, e
 }
 func (o atspiComponent) Contains(m *dbusMessage, x, y int32, coord uint32) (bool, *dbusError) {
+	if coord == 0 && o.a.localCoordinates {
+		return false, nil
+	}
 	r, e := o.GetExtents(m, coord)
 	return x >= r.X && x < r.X+r.Width && y >= r.Y && y < r.Y+r.Height, e
 }
@@ -770,6 +782,9 @@ func (o atspiComponent) GetAccessibleAtPoint(m *dbusMessage, x, y int32, coord u
 	t, n, e := o.a.lookup(m)
 	if e != nil {
 		return atspiNull(), e
+	}
+	if coord == 0 && t.localCoordinates {
+		return atspiNull(), nil
 	}
 	r, e := atspiBounds(t, n, coord)
 	if e != nil {

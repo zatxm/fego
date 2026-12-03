@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image"
+	"image/color"
 	"math"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ func (d *Document) Theme(theme Theme) *Document {
 	d.theme = theme
 	if d.live != nil {
 		d.live.theme = theme
+		d.live.decorate()
 		d.live.invalidate(d.root, true)
 	}
 	return d
@@ -76,12 +78,23 @@ func (d *Document) Mount(host fego.Host) fego.View {
 	}
 	v := &view{doc: d, root: d.root, host: host, theme: d.theme, text: fonttext.New(), needsLayout: true, focusVisible: true, hoveredRow: -1}
 	v.mono = d.newMonospace()
+	v.directPaint = v.paintRegion
+	v.decorate()
 	if r, ok := host.(regionHost); ok && r.RetainsPixels() {
 		v.region = r
 	}
 	d.live = v
 	d.root.attach(v)
 	return v
+}
+
+func (v *view) decorate() {
+	if h, ok := v.host.(interface {
+		SetDecorationColors(color.RGBA, color.RGBA, color.RGBA, color.RGBA, color.RGBA)
+	}); ok {
+		t := v.theme
+		h.SetDecorationColors(t.Sidebar, t.Text, t.Muted, mix(t.Sidebar, t.Border, float32(t.Border.A)/255), t.Raised)
+	}
 }
 
 // regionHost windows retain presented pixels and send Paint after losing them.
@@ -145,10 +158,13 @@ type view struct {
 	toastCancel             func()
 	tip                     tooltip
 	frames, paints          uint64
+	preedit                 string
+	preeditCaret            int
 	accessDirty             bool
 	access                  map[uint64]accessTarget
 	accessNodes             []fego.AccessNode
 	rowLabels               map[[2]uint64]string
+	directPaint             func(*image.RGBA, image.Rectangle)
 	canvas                  *Painter
 	scrolling               *pixelScroll
 	scrollState             pixelScroll
@@ -315,6 +331,10 @@ func (v *view) frame(force bool) {
 		}
 		return
 	}
+	if host, ok := v.host.(interface{ PresentationReady() bool }); ok && !host.PresentationReady() {
+		v.flushAccessibility()
+		return
+	}
 	v.frames++
 	scroll := v.scrolling
 	v.scrolling = nil
@@ -345,7 +365,12 @@ func (v *view) frame(force bool) {
 		}
 	}
 	if v.region != nil {
-		if batch, ok := v.region.(interface{ PresentRegions(func(func(*image.RGBA))) }); ok {
+		if direct, ok := v.region.(interface {
+			PresentDirect([]image.Rectangle, func(*image.RGBA, image.Rectangle)) bool
+		}); ok &&
+			direct.PresentDirect(v.dirty, v.directPaint) {
+			// The compositor can read the pixels directly from the painted buffer.
+		} else if batch, ok := v.region.(interface{ PresentRegions(func(func(*image.RGBA))) }); ok {
 			batch.PresentRegions(v.paintBands)
 		} else {
 			v.paintBands(v.region.PresentRegion)
@@ -617,6 +642,7 @@ func (v *view) Event(e fego.Event) {
 		v.frame(true)
 	case fego.Focus:
 		if !e.Focused {
+			v.preedit = ""
 			v.pressed = nil
 			v.scrollDrag = nil
 			v.dismissTip()

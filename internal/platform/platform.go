@@ -21,6 +21,8 @@ const (
 	PointerCancel
 	TextEdit
 	TextSelection
+	TextPreedit  // transient IME composition; Start is a byte offset within Text
+	PresentReady // a frame-paced window can accept another paint
 )
 
 // A Paint event may carry the lost area in X, Y, Width and Height (device

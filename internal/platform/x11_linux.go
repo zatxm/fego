@@ -328,7 +328,7 @@ type xClipboardRead struct {
 }
 
 // New uses X11, including XWayland on Wayland desktops.
-func New(dispatch func()) (Backend, error) {
+func newX11(dispatch func()) (Backend, error) {
 	if err := loadX11(); err != nil {
 		return nil, fmt.Errorf("load X11: %w", err)
 	}

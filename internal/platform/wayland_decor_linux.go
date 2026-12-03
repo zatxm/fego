@@ -1,0 +1,250 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package platform
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
+
+	fonttext "github.com/zatxm/fego/v26/internal/text"
+)
+
+const (
+	wlTitleHeight  = 34
+	wlResizeBorder = 5
+	wlTitleButton  = 38
+	decorOutside   = -7 - iota
+	decorTitle
+	decorContent
+	decorMinimize
+	decorMaximize
+	decorClose
+)
+
+func (w *waylandWindow) ClientDecorations() bool { return !w.serverDecor }
+
+func (w *waylandWindow) insets() (side, top, bottom int) {
+	if w.serverDecor {
+		return 0, 0, 0
+	}
+	if w.maximized || w.tiled {
+		return 0, wlTitleHeight, 0
+	}
+	return wlResizeBorder, wlResizeBorder + wlTitleHeight, wlResizeBorder
+}
+
+func (w *waylandWindow) decorHit(x, y float32) int {
+	if x < 0 || y < 0 || x >= float32(w.logical.X) || y >= float32(w.logical.Y) {
+		return decorOutside
+	}
+	side, top, bottom := w.insets()
+	if top == 0 {
+		return decorContent
+	}
+	edge := 0
+	if x < float32(side) {
+		edge |= xdgToplevelResizeEdgeLeft
+	}
+	if x >= float32(w.logical.X-side) {
+		edge |= xdgToplevelResizeEdgeRight
+	}
+	if y < float32(side) {
+		edge |= xdgToplevelResizeEdgeTop
+	}
+	if y >= float32(w.logical.Y-bottom) {
+		edge |= xdgToplevelResizeEdgeBottom
+	}
+	if edge != 0 {
+		return edge
+	}
+	if y >= float32(top) {
+		return decorContent
+	}
+	x = float32(w.logical.X-side) - x
+	switch {
+	case x <= wlTitleButton:
+		return decorClose
+	case x <= 2*wlTitleButton:
+		return decorMaximize
+	case x <= 3*wlTitleButton:
+		return decorMinimize
+	default:
+		return decorTitle
+	}
+}
+
+func (w *waylandWindow) decorMotion(x, y float32) bool {
+	hit := w.decorHit(x, y)
+	if hit != w.decorHover {
+		if hit <= decorMinimize || w.decorHover <= decorMinimize {
+			w.decorDirty = true
+		}
+		w.decorHover = hit
+	}
+	cursor := w.cursor
+	switch hit {
+	case xdgToplevelResizeEdgeLeft, xdgToplevelResizeEdgeRight:
+		cursor = "ew-resize"
+	case xdgToplevelResizeEdgeTop, xdgToplevelResizeEdgeBottom:
+		cursor = "ns-resize"
+	case xdgToplevelResizeEdgeTopLeft, xdgToplevelResizeEdgeBottomRight:
+		cursor = "nwse-resize"
+	case xdgToplevelResizeEdgeTopRight, xdgToplevelResizeEdgeBottomLeft:
+		cursor = "nesw-resize"
+	case decorContent:
+	default:
+		cursor = "default"
+	}
+	w.b.input.setCursor(w, cursor)
+	return hit != decorContent
+}
+
+func (w *waylandWindow) decorButton(x, y float32, button int, down bool, serial, when uint32) bool {
+	hit := w.decorHit(x, y)
+	if !down && w.decorPressed != 0 {
+		pressed := w.decorPressed
+		w.decorPressed = 0
+		w.decorDirty = true
+		if pressed == hit && button == 1 {
+			switch hit {
+			case decorClose:
+				w.emit(Event{Kind: Close})
+			case decorMaximize:
+				w.SetMaximized(!w.maximized)
+			case decorMinimize:
+				wlRequest(w.top, xdgToplevelSetMinimized)
+			}
+		}
+		return true
+	}
+	if hit == decorContent {
+		return false
+	}
+	if !down || hit == decorOutside {
+		return true
+	}
+	if hit == decorTitle && button == 3 {
+		wlRequest(w.top, xdgToplevelShowWindowMenu, w.b.seat, uintptr(serial), uintptr(int(x)), uintptr(int(y)))
+		return true
+	}
+	if button != 1 {
+		return true
+	}
+	switch {
+	case hit > 0:
+		wlRequest(w.top, xdgToplevelResize, w.b.seat, uintptr(serial), uintptr(hit))
+	case hit == decorTitle:
+		dx, dy := x-w.lastTitleX, y-w.lastTitleY
+		if w.lastTitleClick != 0 && when-w.lastTitleClick <= 350 && dx*dx+dy*dy <= 36 {
+			w.SetMaximized(!w.maximized)
+			w.lastTitleClick = 0
+		} else {
+			w.lastTitleClick, w.lastTitleX, w.lastTitleY = when, x, y
+			wlRequest(w.top, xdgToplevelMove, w.b.seat, uintptr(serial))
+		}
+	default:
+		w.decorPressed = hit
+		w.decorDirty = true
+	}
+	return true
+}
+
+func (w *waylandWindow) SetDecorationColors(surface, text, muted, border, hover color.RGBA) {
+	c := [5]color.RGBA{surface, text, muted, border, hover}
+	if w.decorColors != c {
+		w.decorColors = c
+		w.decorDirty = true
+	}
+}
+
+func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
+	if w.serverDecor {
+		return
+	}
+	l, t, b := w.insets()
+	s := func(n int) int { return waylandPixels(n, w.scale) }
+	header := w.offset.Y
+	border, surface, fg, hover := color.RGBA{229, 229, 229, 255}, color.RGBA{250, 250, 250, 255}, color.RGBA{23, 23, 23, 255}, color.RGBA{229, 229, 229, 255}
+	if theme := w.decorColors; theme[0].A != 0 {
+		surface, fg, border, hover = theme[0], theme[1], theme[3], theme[4]
+		if !w.activated {
+			fg = theme[2]
+		}
+	} else if !w.activated {
+		fg = color.RGBA{115, 115, 115, 255}
+	}
+	fill := func(r image.Rectangle, c color.RGBA) { draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src) }
+	width, height := w.pixels.X, w.pixels.Y
+	fill(image.Rect(0, 0, width, header), surface)
+	for _, r := range []image.Rectangle{
+		image.Rect(0, 0, width, s(l)), image.Rect(0, header-1, width, header),
+		image.Rect(0, header, s(l), height), image.Rect(width-s(l), header, width, height),
+		image.Rect(0, height-s(b), width, height),
+	} {
+		fill(r, border)
+	}
+	right := w.logical.X - l
+	mid := float64(s((t + l) / 2))
+	for idx, hit := range []int{decorClose, decorMaximize, decorMinimize} {
+		left := right - (idx+1)*wlTitleButton
+		r := image.Rect(s(left+3), s(l+3), s(left+wlTitleButton-3), header-s(3))
+		if w.decorHover == hit || w.decorPressed == hit {
+			fill(r, hover)
+		}
+		x, y, d := s(left+wlTitleButton/2), int(math.Round(mid)), max(3, s(5))
+		switch hit {
+		case decorClose:
+			for offset := -d; offset <= d; offset++ {
+				for _, p := range []image.Point{{X: x + offset, Y: y + offset}, {X: x + offset, Y: y - offset}} {
+					if p.In(dst.Rect) {
+						dst.SetRGBA(p.X, p.Y, fg)
+					}
+				}
+			}
+		case decorMaximize:
+			if w.maximized {
+				fill(image.Rect(x-d+2, y-d-1, x+d+2, y+d-1), fg)
+				fill(image.Rect(x-d+3, y-d, x+d+1, y+d-2), surface)
+			}
+			fill(image.Rect(x-d, y-d, x+d, y+d), fg)
+			fill(image.Rect(x-d+1, y-d+1, x+d-1, y+d-1), surface)
+		case decorMinimize:
+			fill(image.Rect(x-d, y+d-1, x+d, y+d), fg)
+		}
+	}
+	if w.decorFont == nil {
+		w.decorFont = fonttext.New()
+	}
+	size := float32(13) * float32(w.scale) / 120
+	clip := image.Rectangle{Min: image.Pt(s(l+10), s(l)), Max: image.Pt(s(right-3*wlTitleButton), header)}.Intersect(dst.Rect)
+	if !clip.Empty() {
+		y := float32(s(l)) + (float32(header-s(l))-w.decorFont.LineHeight(size, false))/2
+		w.decorFont.Draw(dst, clip, w.title, float32(clip.Min.X), y, size, fg, false)
+	}
+}
+
+func (w *waylandWindow) decorBands() [4]image.Rectangle {
+	if w.serverDecor {
+		return [4]image.Rectangle{}
+	}
+	width, height := w.pixels.X, w.pixels.Y
+	l, _, b := w.insets()
+	side, bottom := waylandPixels(l, w.scale), waylandPixels(b, w.scale)
+	header := w.offset.Y
+	return [4]image.Rectangle{image.Rect(0, 0, width, header), image.Rect(0, header, side, height), image.Rect(width-side, header, width, height), image.Rect(side, height-bottom, width-side, height)}
+}
+
+func (w *waylandWindow) paintDecor(dst *image.RGBA) {
+	w.paintDecorPixels(dst)
+	for _, r := range w.decorBands() {
+		if !w.b.shmRGBA {
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				row := dst.Pix[dst.PixOffset(r.Min.X, y):dst.PixOffset(r.Max.X, y)]
+				xCopyBGRX(row, row)
+			}
+		}
+		w.changed.add(r)
+	}
+}

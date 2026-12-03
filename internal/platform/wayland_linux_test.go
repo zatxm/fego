@@ -1,0 +1,288 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package platform
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/draw"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestWaylandFractionalPixels(t *testing.T) {
+	for _, tc := range []struct{ size, scale, want int }{{1920, 160, 2560}, {1200, 160, 1600}, {100, 150, 125}, {13, 180, 20}, {16, 240, 32}} {
+		if got := waylandPixels(tc.size, uint32(tc.scale)); got != tc.want {
+			t.Errorf("%d at %d: got %d, want %d", tc.size, tc.scale, got, tc.want)
+		}
+	}
+}
+
+func TestWaylandRetainedScrollAndDamage(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 23, 21))
+	for i := range src.Pix {
+		src.Pix[i] = byte(i*13 + i/21)
+	}
+	dirty := image.Rect(3, 4, 18, 19)
+	for _, dy := range []int{-6, 7} {
+		frame := &image.RGBA{Pix: bytes.Clone(src.Pix), Stride: src.Stride, Rect: src.Rect}
+		dst := dirty.Intersect(dirty.Add(image.Pt(0, dy)))
+		moveWaylandPixels(frame, dst, dy)
+		want := &image.RGBA{Pix: bytes.Clone(src.Pix), Stride: src.Stride, Rect: src.Rect}
+		draw.Draw(want, dst, src, dst.Min.Sub(image.Pt(0, dy)), draw.Src)
+		if !bytes.Equal(want.Pix, frame.Pix) {
+			t.Fatalf("scroll %d changed retained pixels", dy)
+		}
+	}
+	var pending wlDamage
+	for i := range 100 {
+		pending.add(image.Rect(i, 0, i+1, 1))
+	}
+	all := image.Rectangle{}
+	for _, r := range pending.rects[:pending.count] {
+		all = all.Union(r)
+	}
+	if all != image.Rect(0, 0, 100, 1) {
+		t.Fatal("damage overflow lost updates", all)
+	}
+}
+
+func TestWaylandKeyNamesAndRepeat(t *testing.T) {
+	for k, want := range map[uintptr]string{0xff51: "ArrowLeft", 0xffff: "Delete", 0xff8d: "Enter", 0x20: "Space", 0x41: "a", 0x01004e2d: "中"} {
+		if got := xKeyName(k); got != want {
+			t.Errorf("%x: %q, want %q", k, got, want)
+		}
+	}
+	i := waylandInput{repeatRate: 25}
+	if i.timeout() != -1 {
+		t.Fatal("idle keyboard must not poll")
+	}
+	now := time.Now()
+	i.repeatAt = now
+	i.repeat(now)
+	if got := i.repeatAt.Sub(now); got != 40*time.Millisecond {
+		t.Fatal("repeat interval", got)
+	}
+	i.repeat(now)
+	if i.repeatAt.Sub(now) != 40*time.Millisecond {
+		t.Fatal("emitted a repeat before its deadline")
+	}
+}
+
+func TestWaylandDecorHit(t *testing.T) {
+	w := waylandWindow{logical: image.Pt(400, 300)}
+	for _, tc := range []struct {
+		x, y float32
+		want int
+	}{
+		{1, 1, xdgToplevelResizeEdgeTopLeft}, {399, 298, xdgToplevelResizeEdgeBottomRight}, {100, 20, decorTitle},
+		{380, 20, decorClose}, {340, 20, decorMaximize}, {300, 20, decorMinimize}, {40, 100, decorContent},
+	} {
+		if got := w.decorHit(tc.x, tc.y); got != tc.want {
+			t.Errorf("%v: got %d", tc, got)
+		}
+	}
+	w.serverDecor = true
+	if w.decorHit(1, 1) != decorContent {
+		t.Fatal("server decorations consume content input")
+	}
+}
+
+func TestWaylandSurroundingText(t *testing.T) {
+	large := bytes.Repeat([]byte("汉字"), 3000)
+	s, a, c, r := waylandSurrounding(string(large), 3000, 3002, false)
+	if len(s) > 4000 || a < 0 || c > a+6 || a > len(s) || c > len(s) || s[a:c] != "汉字" || r <= 0 {
+		t.Fatalf("invalid IME context %d %d %d %d", len(s), a, c, r)
+	}
+	if s, _, _, _ := waylandSurrounding("secret", 0, 6, true); s != "" {
+		t.Fatal("published password text")
+	}
+}
+
+func waylandTestDisplay(t *testing.T) {
+	t.Helper()
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		return
+	}
+	weston, err := exec.LookPath("weston")
+	if err != nil {
+		t.Skip("no dedicated Wayland display or Weston executable")
+	}
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("WAYLAND_DISPLAY", "fego-test")
+	cmd := exec.Command(weston, "--backend=headless", "--renderer=pixman", "--no-config", "--socket=fego-test", "--idle-time=0", "--log="+filepath.Join(dir, "weston.log"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if info, err := os.Stat(filepath.Join(dir, "fego-test")); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return
+		}
+	}
+	log, _ := os.ReadFile(filepath.Join(dir, "weston.log"))
+	t.Fatalf("Weston did not open the test display: %s", log)
+}
+
+func TestWaylandNative(t *testing.T) {
+	if os.Getenv("FEGO_WAYLAND_TEST") != "1" {
+		t.Skip("set FEGO_WAYLAND_TEST=1 with a dedicated Wayland display")
+	}
+	waylandTestDisplay(t)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var b *waylandBackend
+	var w *waylandWindow
+	stage := 0
+	posts := make(chan struct{}, 1)
+	send := func() { posts <- struct{}{}; b.Wake() }
+	native, err := newWayland(func() {
+		select {
+		case <-posts:
+			switch stage {
+			case 1:
+				if !w.PresentationReady() {
+					time.AfterFunc(8*time.Millisecond, send)
+					return
+				}
+				if !w.ScrollPixels(image.Rect(2, 2, 35, 40), image.Pt(0, 2)) {
+					t.Error("retained scroll rejected")
+					b.Quit()
+					return
+				}
+				buf := w.painting
+				w.PresentDirect([]image.Rectangle{image.Rect(3, 3, 7, 5)}, func(dst *image.RGBA, r image.Rectangle) {
+					draw.Draw(dst, r, image.NewUniform(color.RGBA{90, 40, 20, 255}), image.Point{}, draw.Src)
+				})
+				if w.front != buf || w.frame == 0 || w.changed.count != 2 {
+					t.Error("partial update did not submit both damage rectangles")
+				}
+				stage = 2
+				w.Hide()
+				if w.front != nil || w.frame != 0 || !w.hidden {
+					t.Error("hide retained Wayland buffers")
+				}
+				w.Show()
+			default:
+			}
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = native.(*waylandBackend)
+	defer func() {
+		if b.wakeFD >= 0 {
+			b.release()
+		}
+	}()
+	win, err := b.Open(Options{Title: "Fego native smoke", AppID: "org.fego.test", Width: 120, Height: 90, Minimum: image.Pt(100, 70)}, func(e Event) {
+		if e.Kind != Resize {
+			return
+		}
+		if e.Scale < 1 || e.Width < 120 || e.Height < 90 {
+			t.Errorf("invalid size event %+v", e)
+		}
+		content := image.Rect(0, 0, e.Width, e.Height)
+		if !w.PresentDirect([]image.Rectangle{content}, func(dst *image.RGBA, r image.Rectangle) {
+			draw.Draw(dst, r, image.NewUniform(color.RGBA{23, 50, 90, 255}), image.Point{}, draw.Src)
+		}) {
+			t.Error("failed to paint configured window")
+		}
+		if w.front == nil || w.front.content.Rect != content {
+			t.Error("native backing dimensions differ from client size")
+		}
+		if stage == 0 {
+			stage = 1
+			go send()
+		} else if stage == 2 {
+			stage = 3
+			b.Quit()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = win.(*waylandWindow)
+	deadline := time.Now().Add(5 * time.Second)
+	for !b.quit && time.Now().Before(deadline) {
+		for w := range b.windows {
+			w.service()
+		}
+		_, err = b.poll(b.pollFDs[:], 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.pollFDs[1].Revents != 0 {
+			b.drainWake()
+			b.dispatch()
+		}
+	}
+	if stage != 3 {
+		t.Fatalf("Wayland smoke stopped at stage %d", stage)
+	}
+}
+
+func TestWaylandEGL(t *testing.T) {
+	if os.Getenv("FEGO_WAYLAND_GL_TEST") != "1" {
+		t.Skip("set FEGO_WAYLAND_GL_TEST=1 to require hardware EGL on the test compositor")
+	}
+	waylandTestDisplay(t)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	n, err := newWayland(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := n.(*waylandBackend)
+	defer b.release()
+	frames := 0
+	var w *waylandWindow
+	win, err := b.Open(Options{Title: "Fego EGL smoke", Width: 180, Height: 120}, func(ev Event) {
+		if ev.Kind != Resize {
+			return
+		}
+		if !w.GPUActive() {
+			t.Error("hardware OpenGL not active")
+			b.Quit()
+			return
+		}
+		buf := image.NewRGBA(image.Rect(0, 0, ev.Width, ev.Height))
+		draw.Draw(buf, buf.Rect, image.NewUniform(color.RGBA{100, 50, 20, 255}), image.Point{}, draw.Src)
+		drawFrame := func(upload func(*image.RGBA)) { upload(buf) }
+		if !w.PresentGPURegions(buf.Rect.Size(), drawFrame) {
+			t.Error("EGL frame failed")
+			b.Quit()
+			return
+		}
+		frames++
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = win.(*waylandWindow)
+	w.SetGPUEnabled(true)
+	for deadline := time.Now().Add(5 * time.Second); !b.quit && time.Now().Before(deadline); {
+		w.service()
+		if _, err := b.poll(b.pollFDs[:1], 30); err != nil {
+			t.Fatal(err)
+		}
+		if frames > 0 && w.frame == 0 {
+			if w.graphics.renderer.size != w.pixels {
+				t.Error("texture size differs from physical frame size")
+			}
+			if !w.SetGPUEnabled(false) || w.GPUActive() {
+				t.Error("could not switch to CPU presentation")
+			}
+			return
+		}
+	}
+	t.Fatal("Wayland EGL frame did not reach the compositor")
+}

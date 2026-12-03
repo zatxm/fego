@@ -635,7 +635,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		p.clip = p.clip.Intersect(inner.pixels(v.scale))
 		text, password := e.text, e.password
 		ink := fg
-		if text == "" {
+		if text == "" && (v.focused != e || v.preedit == "") {
 			text = e.emptyFieldText()
 			if v.showsFieldHint(e) {
 				text = e.placeholder
@@ -660,6 +660,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			x, y := v.caretPosition(e, inner)
 			p.Rect(v.inputCaretRect(e, x, y), t.Accent)
 		}
+		v.paintPreedit(p, e, inner, font, fg)
 		if e.multiline && e.readOnly && e.maxScroll() > 0 {
 			p.clip = fieldClip
 			_, thumb := scrollbar(e)
@@ -997,6 +998,28 @@ func flexibleColumnWidth(e *Element) float32 {
 		}
 	}
 	return max(40, (e.rect.W-fixed)/float32(max(1, flex)))
+}
+
+func (v *view) paintPreedit(p *Painter, e *Element, inner Rect, font float32, ink Color) {
+	if v.focused != e || v.preedit == "" {
+		return
+	}
+	clip := p.clip
+	p.clip = clip.Intersect(inner.pixels(v.scale))
+	x, y := v.caretPosition(e, inner)
+	line := v.inputLineHeight(font)
+	width := max(2, v.inputAdvance(v.preedit, font))
+	p.Rect(Rect{x, y, width, line}, v.theme.Surface)
+	p.Label(v.preedit, x, y, font, ink, false)
+	p.Rect(Rect{x, y + line - 1, width, 1}, v.theme.Accent)
+	if v.preeditCaret >= 0 {
+		at := min(v.preeditCaret, len(v.preedit))
+		for at > 0 && at < len(v.preedit) && !utf8.RuneStart(v.preedit[at]) {
+			at--
+		}
+		p.Rect(v.inputCaretRect(e, x+v.inputAdvance(v.preedit[:at], font), y), v.theme.Accent)
+	}
+	p.clip = clip
 }
 
 func (v *view) paintSelection(p *Painter, e *Element, inner Rect, font float32) {

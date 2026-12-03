@@ -1,12 +1,37 @@
-//go:build !android
+//go:build !android && (amd64 || arm64)
 
 package platform
 
 import (
+	"fmt"
 	"image"
+	"os"
 	"strings"
 	"unsafe"
 )
+
+// X11 remains the default during the native Wayland rollout.
+func New(dispatch func()) (Backend, error) {
+	switch mode := os.Getenv("FEGO_BACKEND"); mode {
+	case "", "x11":
+		return newX11(dispatch)
+	case "wayland":
+		b, err := newWayland(dispatch)
+		if err == nil {
+			return b, nil
+		}
+		fmt.Fprintln(os.Stderr, "fego: Wayland unavailable, falling back to X11:", err)
+		x, xerr := newX11(dispatch)
+		if xerr != nil {
+			return nil, fmt.Errorf("Wayland: %v; X11: %w", err, xerr)
+		}
+		return x, nil
+	default:
+		return nil, fmt.Errorf("fego: unknown Linux backend %q", mode)
+	}
+}
+
+func (b *xBackend) Backend() string { return "x11" }
 
 func (b *xBackend) Configure(_ string, _ string, _ *image.NRGBA) error { return nil }
 

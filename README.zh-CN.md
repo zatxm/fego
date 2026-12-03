@@ -16,14 +16,18 @@
 
 | 平台 | 窗口系统 | 架构 |
 | --- | --- | --- |
-| Linux | X11；Wayland 桌面通过 XWayland | amd64、arm64 |
+| Linux | X11、XWayland 或原生 Wayland（手动启用） | amd64、arm64 |
 | Windows | Win32 | amd64、arm64 |
 | macOS | Cocoa | amd64、arm64 |
 | Android | 原生 Activity | arm64、amd64 |
 | iOS | UIKit | arm64 |
 | 浏览器 | Canvas | WebAssembly |
 
-Linux 运行时需要 X11 或 XWayland；本地服务器与 `libXext` 支持 MIT-SHM 时，窗口更新使用共享内存，否则回退为普通上传。中文显示需要系统中文字体，建议安装 Noto Sans CJK；Windows 和 macOS 使用系统字体。没有可用的系统拉丁字体时，会回退到内嵌 Go 字体。
+Linux 默认使用 X11。设置 `FEGO_BACKEND=wayland` 可启用原生 Wayland，按合成器的分数缩放比例绘制。Wayland 连接失败或缺少所需协议时会回退到 X11，也可用 `FEGO_BACKEND=x11` 显式选择 X11。应用可以在 `WhenReady` 中调用 `app.Platform()` 查询实际后端。
+
+原生 Wayland 需要 `libwayland-client.so.0`（libwayland 1.20 或以上）和 `libxkbcommon.so.0`。Debian、Ubuntu 对应 `libwayland-client0` 与 `libxkbcommon0`。旧合成器可用可选的 `libwayland-cursor0` 加载主题光标。开启 GPU 呈现还需 `libwayland-egl1` 和可用的 EGL/OpenGL 驱动。X11 在支持 MIT-SHM 时通过共享内存上传像素，否则使用普通上传。
+
+中文显示需要系统中文字体，Linux 建议安装 Noto Sans CJK。Windows 和 macOS 使用系统字体。缺少可用的系统拉丁字体时，回退到内嵌 Go 字体。
 
 ## 快速开始
 
@@ -179,7 +183,7 @@ list.Fill()
 
 GPU 呈现默认关闭。创建窗口时可设置 `WindowOptions.GPU`，也可以在 UI 线程调用 `window.SetGPUEnabled(true)`。Linux、Windows 和 macOS 使用 OpenGL，浏览器使用 WebGL 2。用 `window.GPUActive()` 检查是否成功启用。硬件路径不可用时回退至 CPU 呈现。控件和路径由 Go 栅格化，可用 `window.SetFragmentShader` 通过 `frameTexture` 和 `frameUV` 应用整窗 GLSL 效果。桌面 OpenGL 呈现器将变化区域分块写入纹理，每帧交换一次缓冲。Android 使用分块位图，iOS 使用 Core Animation 图层，两端均按需更新。
 
-在 Linux 上，仅需呈现像素的应用还可设置 `WindowOptions.X11Render`，让支持 DRI3 的 X 服务处理合成。这条路径按变化区域更新，省去应用进程内的 OpenGL 驱动。自定义片段着色器需要使用 OpenGL 路径。
+使用 X11 后端时，仅需呈现像素的应用还可设置 `WindowOptions.X11Render`，让支持 DRI3 的 X 服务处理合成。这条路径按变化区域更新，省去应用进程内的 OpenGL 驱动。自定义片段着色器需要使用 OpenGL 路径。
 
 ## 文本与无障碍
 
@@ -189,7 +193,8 @@ GPU 呈现默认关闭。创建窗口时可设置 `WindowOptions.GPU`，也可�
 
 ## 功能边界
 
-- Linux 窗口使用 X11 或 XWayland，画布支持二维绘图。
+- Wayland 应用可以恢复窗口尺寸和最大化状态。屏幕位置和前台激活由合成器管理。原生 Wayland 窗口没有 X11 窗口 ID，`zenity --attach` 等依赖窗口 ID 的功能需要 X11 后端。
+- Wayland 输入法需要合成器提供 text-input-v3。缺少该协议时仍可使用键盘布局和组合键输入。
 - `CodeEditor` 提供文本编辑和行号，不包含 LSP 或富文本所见即所得编辑。
 - Markdown 支持常用语法，尚未覆盖完整 CommonMark；HTML 按普通文本显示，链接通过回调通知应用，仅接受 http、https 和 mailto。
 

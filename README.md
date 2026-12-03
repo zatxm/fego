@@ -16,14 +16,18 @@ Build layouts, forms, data views, and text editors with retained Go controls and
 
 | Platform | Window system | Architectures |
 | --- | --- | --- |
-| Linux | X11; XWayland on Wayland desktops | amd64, arm64 |
+| Linux | X11, XWayland, or native Wayland (opt-in) | amd64, arm64 |
 | Windows | Win32 | amd64, arm64 |
 | macOS | Cocoa | amd64, arm64 |
 | Android | Native activity | arm64, amd64 |
 | iOS | UIKit | arm64 |
 | Browser | Canvas | WebAssembly |
 
-Linux requires X11 or XWayland at runtime; when `libXext` and a local server provide MIT-SHM, window updates use shared memory and otherwise fall back to regular uploads. CJK text needs system fonts with the appropriate glyphs; Noto Sans CJK is recommended on Linux. Windows and macOS use system fonts. An embedded Go font is used when no suitable system Latin font is available.
+Linux uses X11 by default. Set `FEGO_BACKEND=wayland` to use the native Wayland backend and render at the compositor’s fractional scale. Startup falls back to X11 if the Wayland connection or required protocols are unavailable. Use `FEGO_BACKEND=x11` to choose X11 explicitly. In `WhenReady`, call `app.Platform()` to check the selected backend.
+
+Native Wayland needs `libwayland-client.so.0` (libwayland 1.20 or newer) and `libxkbcommon.so.0`. On Debian and Ubuntu, install `libwayland-client0` and `libxkbcommon0`. The optional `libwayland-cursor0` supplies themed cursors on older compositors. Opt-in GPU presentation additionally needs `libwayland-egl1` and a working EGL/OpenGL driver. X11 uses MIT-SHM when available and falls back to ordinary uploads.
+
+CJK text needs system fonts with the appropriate glyphs. Noto Sans CJK is recommended on Linux. Windows and macOS use system fonts. An embedded Go font is used when no suitable system Latin font is available.
 
 ## Quick start
 
@@ -179,7 +183,7 @@ Use `ui.Path` with `FillPath` or `StrokePath` in a canvas. Charts use the shadcn
 
 GPU presentation defaults to off. Set `WindowOptions.GPU` at creation or call `window.SetGPUEnabled(true)` on the UI thread to enable it. Linux, Windows, and macOS use OpenGL, and the browser uses WebGL 2. `window.GPUActive()` reports whether initialization succeeded. CPU presentation resumes when the hardware path is unavailable. Controls and paths are rasterized in Go. Applications can apply a full-frame GLSL effect with `window.SetFragmentShader` using `frameTexture` and `frameUV`. The desktop OpenGL presenter uploads damaged bands into a retained texture and swaps once per frame. Android uses mutable bitmap tiles and iOS uses Core Animation layers. Both request a frame when content changes.
 
-On Linux, apps that only present pixels can also set `WindowOptions.X11Render` to use the X server for compositing on DRI3 displays. This path retains damage regions without loading an OpenGL driver into the application. Custom fragment shaders require the OpenGL path.
+On the X11 backend, apps that only present pixels can also set `WindowOptions.X11Render` to use the X server for compositing on DRI3 displays. This path retains damage regions without loading an OpenGL driver into the application. Custom fragment shaders require the OpenGL path.
 
 ## Text and accessibility
 
@@ -189,7 +193,8 @@ Password fields disable copying and cutting, and accessibility interfaces expose
 
 ## Limitations
 
-- Linux windows use X11 or XWayland. The canvas supports two-dimensional drawing.
+- Wayland apps can restore window size and maximized state. The compositor controls screen position and activation. Native Wayland windows have no X11 window ID, so X11-only features such as `zenity --attach` require the X11 backend.
+- Wayland input methods need compositor support for text-input-v3. On compositors without it, input uses the keyboard layout and compose sequences.
 - `CodeEditor` provides text editing and line numbers, without LSP or rich-text WYSIWYG editing.
 - Markdown supports common syntax but does not implement all of CommonMark. HTML is displayed as plain text. Links notify the application through a callback and accept only http, https, and mailto.
 

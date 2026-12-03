@@ -129,6 +129,24 @@ type regionHost interface {
 	PresentRegion(*image.RGBA)
 }
 
+// Forward frame pacing and direct painting so measurements include the
+// same presentation path as a normal document.
+func (h *measuredHost) PresentationReady() bool {
+	if ready, ok := h.Host.(interface{ PresentationReady() bool }); ok {
+		return ready.PresentationReady()
+	}
+	return true
+}
+func (h *measuredHost) PresentDirect(damage []image.Rectangle, paint func(*image.RGBA, image.Rectangle)) bool {
+	if host, ok := h.Host.(interface {
+		PresentDirect([]image.Rectangle, func(*image.RGBA, image.Rectangle)) bool
+	}); ok && host.PresentDirect(damage, paint) {
+		h.presented = true
+		return true
+	}
+	return false
+}
+
 func (h *measuredHost) RetainsPixels() bool { return h.Host.(regionHost).RetainsPixels() }
 func (h *measuredHost) PresentRegion(img *image.RGBA) {
 	h.Host.(regionHost).PresentRegion(img)

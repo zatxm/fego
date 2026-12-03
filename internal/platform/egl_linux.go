@@ -39,16 +39,19 @@ var gpuX11Query func(uintptr, string, *int32, *int32, *int32) int32
 var gpuX11Visual func(uintptr) uintptr
 var gpuX11Sync func(uintptr, int32) int32
 
+var loadEGLLinuxX11 = sync.OnceValue(func() error {
+	x11, err := purego.Dlopen("libX11.so.6", purego.RTLD_NOW|purego.RTLD_LOCAL)
+	if err != nil {
+		return err
+	}
+	purego.RegisterLibFunc(&gpuX11Query, x11, "XQueryExtension")
+	purego.RegisterLibFunc(&gpuX11Visual, x11, "XVisualIDFromVisual")
+	purego.RegisterLibFunc(&gpuX11Sync, x11, "XSync")
+	return nil
+})
+
 func loadEGL() error {
 	egl.once.Do(func() {
-		x11, err := purego.Dlopen("libX11.so.6", purego.RTLD_NOW|purego.RTLD_LOCAL)
-		if err != nil {
-			egl.err = err
-			return
-		}
-		purego.RegisterLibFunc(&gpuX11Query, x11, "XQueryExtension")
-		purego.RegisterLibFunc(&gpuX11Visual, x11, "XVisualIDFromVisual")
-		purego.RegisterLibFunc(&gpuX11Sync, x11, "XSync")
 		lib, err := purego.Dlopen("libEGL.so.1", purego.RTLD_NOW|purego.RTLD_LOCAL)
 		if err != nil {
 			egl.err = err
@@ -79,6 +82,8 @@ func loadEGL() error {
 type eglContext struct {
 	b                         *xBackend
 	display, surface, context uintptr
+	native                    uintptr
+	wayland                   *waylandBackend
 	swapDamage                uintptr
 	age                       int32
 	previous                  [2]eglDamage
@@ -171,6 +176,9 @@ func openEGL(xdisplay uintptr) (r eglStart) {
 	defer runtime.UnlockOSThread()
 	r.xdisplay = xdisplay
 	if r.err = loadEGL(); r.err != nil {
+		return r
+	}
+	if r.err = loadEGLLinuxX11(); r.err != nil {
 		return r
 	}
 	if r.xdisplay == 0 {
@@ -307,7 +315,14 @@ func (w *xWindow) newGPUContext() (glContext, error) {
 	}
 	b.eglContexts++
 	c := &eglContext{b: b, display: display, surface: surface, context: ctx}
-	extensions := " " + xString(egl.queryString(display, 0x3055)) + " "
+	if err := c.initializePresent(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *eglContext) initializePresent() error {
+	extensions := " " + xString(egl.queryString(c.display, 0x3055)) + " "
 	for _, name := range [...]string{"KHR", "EXT"} {
 		if strings.Contains(extensions, " EGL_"+name+"_swap_buffers_with_damage ") {
 			c.swapDamage = egl.getProc("eglSwapBuffersWithDamage" + name)
@@ -316,13 +331,13 @@ func (w *xWindow) newGPUContext() (glContext, error) {
 	}
 	if !c.MakeCurrent() {
 		c.Close()
-		return nil, errors.New("activate EGL window context")
+		return errors.New("activate EGL window context")
 	}
 	if strings.Contains(extensions, " EGL_EXT_buffer_age ") {
 		c.queryAge = c.Proc("eglQuerySurface")
 	}
-	egl.swapInterval(display, 0)
-	return c, nil
+	egl.swapInterval(c.display, 0)
+	return nil
 }
 
 // A back buffer aged N last held the frame from N swaps ago. Repair its
@@ -435,11 +450,19 @@ func (c *eglContext) Close() {
 	}
 	// Presents travel on the EGL connection, unordered with the window's own
 	// requests: let them land before CPU uploads replace this surface.
-	gpuX11Sync(c.b.eglXDisplay, 0)
+	if c.b != nil {
+		gpuX11Sync(c.b.eglXDisplay, 0)
+	}
 	egl.makeCurrent(c.display, 0, 0, 0)
 	egl.destroySurface(c.display, c.surface)
 	egl.destroyContext(c.display, c.context)
 	c.surface, c.context = 0, 0
-	c.b.eglContexts--
-	c.b.releaseEGL()
+	if c.wayland != nil {
+		wlEGL.destroy(c.native)
+		c.wayland.eglWindows--
+		c.wayland.releaseEGL()
+	} else {
+		c.b.eglContexts--
+		c.b.releaseEGL()
+	}
 }

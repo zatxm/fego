@@ -391,6 +391,12 @@ func (v *view) input(ev fego.Event) {
 		case "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End":
 			v.navigate(e, ev.Key)
 		}
+	case fego.TextPreedit:
+		e := v.focused
+		if e != nil && !e.readOnly && !e.password && (e.kind == kInput || e.kind == kEditor) && len(ev.Text) <= 4096 {
+			v.preedit, v.preeditCaret = ev.Text, ev.Start
+			v.repaint(e, false)
+		}
 	case fego.Text, fego.TextEdit, fego.TextSelection:
 		e := v.focused
 		if e != nil && v.available(e) && (e.kind == kInput || e.kind == kEditor) && len(ev.Text) <= 4<<20 {
@@ -511,6 +517,7 @@ func (v *view) focus(e *Element) {
 		return
 	}
 	old := v.focused
+	v.preedit = ""
 	v.focused = e
 	if old != nil {
 		if old.kind == kInput && old.floatingLabel != "" && old.text == "" && old.placeholder != "" {
