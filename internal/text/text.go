@@ -597,7 +597,47 @@ func (s *System) rasterize(key glyphKey, g *glyph) {
 	}
 	g.mask = image.NewAlpha(r)
 	draw.Draw(g.mask, g.mask.Bounds(), mask, at, draw.Src)
+	if lut := glyphContrast(key.size); lut != nil {
+		for i, v := range g.mask.Pix {
+			g.mask.Pix[i] = lut[v]
+		}
+	}
 	s.glyphBytes += len(g.mask.Pix)
+}
+
+const (
+	contrastFullPixels = 16
+	contrastNonePixels = 32
+	contrastSteps      = 8
+	contrastMax        = .4
+)
+
+// Unhinted outlines spread small stems over two partially covered pixels and
+// read as hazy, especially after compositor scaling. Raising partial coverage
+// of small glyphs, as FreeType's stem darkening does, restores stem contrast
+// while leaving full and empty pixels unchanged. Large glyphs stay untouched.
+var glyphContrastLUTs = func() (luts [contrastSteps][256]uint8) {
+	for step := range luts {
+		k := contrastMax * float64(step+1) / contrastSteps
+		for v := range luts[step] {
+			c := float64(v) / 255
+			luts[step][v] = uint8(math.Round(255 * (1 - math.Pow(1-c, 1+k))))
+		}
+	}
+	return
+}()
+
+func glyphContrast(size fixed.Int26_6) *[256]uint8 {
+	px := float64(size) / 64
+	if px >= contrastNonePixels {
+		return nil
+	}
+	t := min(1, (contrastNonePixels-px)/(contrastNonePixels-contrastFullPixels))
+	step := int(math.Round(t*contrastSteps)) - 1
+	if step < 0 {
+		return nil
+	}
+	return &glyphContrastLUTs[step]
 }
 
 type glyphViewport struct {

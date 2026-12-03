@@ -275,3 +275,88 @@ func TestKeyframesAndTimeline(t *testing.T) {
 		t.Fatal("cancel retained a pending tick")
 	}
 }
+
+func TestStrokePathSnapsRunsAndFillsJoins(t *testing.T) {
+	for _, scale := range []float32{1, 1.25, 2} {
+		r := image.Rect(0, 0, 60, 60)
+		dst := image.NewRGBA(r)
+		var path Path
+		// A right angle with integer logical coordinates, as icons use.
+		path.MoveTo(4, 10)
+		path.LineTo(20, 10)
+		path.LineTo(20, 24)
+		p := Painter{dst: dst, clip: r, scale: scale}
+		p.StrokePath(&path, 1.6, RGB(0, 0, 0))
+		// The horizontal run must cover one full device row at every scale.
+		x := int(12 * scale)
+		full := 0
+		for y := range r.Dy() {
+			if dst.RGBAAt(x, y).A == 255 {
+				full++
+			}
+		}
+		if full == 0 {
+			t.Fatalf("scale %.2f: horizontal stroke has no fully covered row", scale)
+		}
+		// Overlapping segment and join outlines must not cancel each other.
+		jx, jy := int(20*scale), int(10*scale)
+		inner := 0
+		for y := jy - 1; y <= jy+1; y++ {
+			for x := jx - 1; x <= jx+1; x++ {
+				if dst.RGBAAt(x, y).A == 255 {
+					inner++
+				}
+			}
+		}
+		if inner < 3 {
+			t.Fatalf("scale %.2f: join has %d fully covered pixels", scale, inner)
+		}
+	}
+	var closed Path
+	closed.MoveTo(2, 2)
+	closed.LineTo(14, 2)
+	closed.LineTo(14, 14)
+	closed.Close()
+	dst := image.NewRGBA(image.Rect(0, 0, 18, 18))
+	p := Painter{dst: dst, clip: dst.Rect, scale: 1}
+	p.StrokePath(&closed, 1, RGB(0, 0, 0))
+	if dst.RGBAAt(10, 5).A != 0 || dst.RGBAAt(14, 8).A != 255 {
+		t.Fatal("closed stroke filled its interior or missed its edge")
+	}
+}
+
+func TestStrokePathCacheMatchesFreshRaster(t *testing.T) {
+	var path Path
+	path.MoveTo(3, 4)
+	path.CubicTo(9, -2, 18, 6, 14, 15)
+	path.LineTo(4, 15)
+	path.Close()
+	paint := func(origin float32, clip image.Rectangle) *image.RGBA {
+		dst := image.NewRGBA(image.Rect(0, 0, 48, 48))
+		p := Painter{dst: dst, clip: clip, scale: 1.25, originX: origin, originY: origin}
+		p.StrokePath(&path, 1.6, RGBA(20, 40, 200, 200))
+		return dst
+	}
+	for _, origin := range []float32{0, 3.3, 7.71} {
+		strokeCache.Lock()
+		strokeCache.masks, strokeCache.bytes = nil, 0
+		strokeCache.Unlock()
+		full := image.Rect(0, 0, 48, 48)
+		fresh := paint(origin, full)
+		if cached := paint(origin, full); !bytes.Equal(fresh.Pix, cached.Pix) {
+			t.Fatalf("origin %.2f: cached stroke differs from a fresh raster", origin)
+		}
+		band := image.Rect(0, 14, 48, 21)
+		clipped := paint(origin, band)
+		for y := range 48 {
+			a, b := fresh.PixOffset(0, y), fresh.PixOffset(0, y+1)
+			want := fresh.Pix[a:b]
+			if y < band.Min.Y || y >= band.Max.Y {
+				want = make([]byte, b-a)
+			}
+			if !bytes.Equal(clipped.Pix[a:b], want) {
+				t.Fatalf("origin %.2f: banded stroke differs at row %d", origin, y)
+			}
+		}
+	}
+}
