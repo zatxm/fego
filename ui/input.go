@@ -5,11 +5,38 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/zatxm/fego/v26"
 )
+
+type inputClick struct {
+	field    *Element
+	at       time.Time
+	x, y     float32
+	released bool
+}
+
+func (click inputClick) near(x, y float32) bool {
+	dx, dy := x-click.x, y-click.y
+	return dx*dx+dy*dy <= 36
+}
+
+func (v *view) doubleClickInput(e *Element, x, y float32, extend bool) bool {
+	if e.multiline || extend {
+		v.inputClick = inputClick{}
+		return false
+	}
+	previous := v.inputClick
+	if previous.field == e && previous.released && previous.near(x, y) && time.Since(previous.at) <= 450*time.Millisecond {
+		v.inputClick = inputClick{}
+		return true
+	}
+	v.inputClick = inputClick{field: e, at: time.Now(), x: x, y: y}
+	return false
+}
 
 func (v *view) forget(subtree *Element) {
 	inside := func(e *Element) bool {
@@ -53,7 +80,7 @@ func (e *Element) interactive() bool {
 	case kVirtualRow:
 		return e.parent != nil && e.parent.virtual.selectable(int(e.rowIndex))
 	}
-	return e.onClick != nil || e.onLink != nil || e.onPoint != nil
+	return e.selectableText || e.onClick != nil || e.onLink != nil || e.onPoint != nil
 }
 func hit(e *Element, x, y float32) *Element {
 	if target := pointerTarget(e, x, y); target != nil && !target.disabled {
@@ -102,7 +129,7 @@ func elementCursor(e *Element) string {
 	if e == nil || e.kind == kVirtualList && e.onClick == nil {
 		return "default"
 	}
-	if e.kind == kInput || e.kind == kEditor {
+	if e.kind == kInput || e.kind == kEditor || e.selectableText {
 		return "text"
 	}
 	return "pointer"
@@ -175,6 +202,9 @@ func (v *view) input(ev fego.Event) {
 	}
 	switch ev.Kind {
 	case fego.PointerMove:
+		if v.inputClick.field != nil && !v.inputClick.near(x, y) {
+			v.inputClick = inputClick{}
+		}
 		if v.scrollDrag != nil {
 			v.dragScroll(y)
 			return
@@ -215,7 +245,9 @@ func (v *view) input(ev fego.Event) {
 			}
 		}
 		if e := v.pressed; e != nil {
-			if e.kind == kSlider {
+			if e.selectableText && v.textSelect != nil {
+				v.extendTextSelection(x, y)
+			} else if e.kind == kSlider {
 				v.slide(e, x)
 			} else if e.kind == kInput || e.kind == kEditor {
 				if cursor := v.textPosition(e, x, y); cursor != e.cursor {
@@ -249,6 +281,9 @@ func (v *view) input(ev fego.Event) {
 			v.focus(e)
 		}
 		if e != nil {
+			if e.selectableText {
+				v.beginTextSelection(e, x, y, ev.Shift)
+			}
 			if e.kind == kEditor {
 				state := e.sourceIndex()
 				if ev.Alt {
@@ -269,6 +304,12 @@ func (v *view) input(ev fego.Event) {
 				}
 			}
 			if e.kind == kInput || e.kind == kEditor {
+				if e.kind == kInput && v.doubleClickInput(e, x, y, ev.Shift) {
+					e.own().anchor, e.cursor = 0, utf8.RuneCountInString(e.text)
+					v.pressed = nil
+					v.invalidate(e, false)
+					return
+				}
 				e.own().cursor = v.textPosition(e, x, y)
 				if !ev.Shift {
 					e.own().anchor = e.cursor
@@ -287,6 +328,7 @@ func (v *view) input(ev fego.Event) {
 		}
 	case fego.PointerCancel:
 		v.scrollDrag = nil
+		v.inputClick = inputClick{}
 		if e := v.pressed; e != nil {
 			v.pressed = nil
 			if e.rowCount() == 0 {
@@ -303,6 +345,9 @@ func (v *view) input(ev fego.Event) {
 		}
 		e := v.pressed
 		v.pressed = nil
+		if v.inputClick.field != nil && v.inputClick.field == e {
+			v.inputClick.released = v.inputClick.near(x, y)
+		}
 		if e != nil {
 			if e.rowCount() == 0 {
 				v.repaint(e, false)
@@ -321,6 +366,12 @@ func (v *view) input(ev fego.Event) {
 					l.click(int(e.rowIndex), ev)
 				}
 				break
+			}
+			if e.selectableText && v.textSelect != nil {
+				v.extendTextSelection(x, y)
+				if v.textSelect.anchor != v.textSelect.caret {
+					return
+				}
 			}
 			if e == hit(root, x, y) {
 				v.activate(e, x, y)
@@ -358,6 +409,9 @@ func (v *view) input(ev fego.Event) {
 		}
 		e := v.focused
 		if e == nil || !v.available(e) {
+			return
+		}
+		if e.selectableText && v.textSelectionKey(e, ev) {
 			return
 		}
 		if e.kind == kInput || e.kind == kEditor {
@@ -517,6 +571,8 @@ func (v *view) focus(e *Element) {
 		return
 	}
 	old := v.focused
+	v.textSelect = nil
+	v.inputClick = inputClick{}
 	v.preedit = ""
 	v.focused = e
 	if old != nil {
@@ -533,7 +589,8 @@ func (v *view) focus(e *Element) {
 			v.damageFloatingTitle(e)
 		}
 		v.invalidate(e, false)
-		for parent := e.parent; parent != nil; parent = parent.parent {
+		// Clicking text in the middle of a long message must not scroll it away.
+		for parent := e.parent; parent != nil && (!e.selectableText || v.focusVisible); parent = parent.parent {
 			if !parent.scrollable {
 				continue
 			}

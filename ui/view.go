@@ -134,6 +134,8 @@ type view struct {
 	needsLayout             bool
 	reflowed                bool
 	hover, pressed, focused *Element
+	textSelect              *textSelection
+	inputClick              inputClick
 	hoveredRow              int
 	focusVisible            bool
 	scrollDrag              *Element
@@ -304,6 +306,9 @@ func (v *view) frame(force bool) {
 		v.layoutToastButton()
 		if v.popup != nil {
 			v.placePopup(v.popup)
+		}
+		if v.textSelect != nil {
+			v.layoutTextSelection()
 		}
 		v.dirty = append(v.dirty[:0], v.size)
 		v.needsLayout = false

@@ -146,6 +146,7 @@ type Element struct {
 	text, label               string
 	tooltip                   string
 	disabled, hidden, primary bool
+	selectableText            bool
 	measuredHeight            float32 // retained virtual row
 	onClick                   func()
 	scroll, contentH          float32
@@ -269,6 +270,14 @@ func Text(s string) *Element { e := element(kText); e.text = s; return e }
 func WrappedText(s string) *Element {
 	e := Text(s).FillWidth()
 	e.own().wrap = &wrappedLabel{}
+	return e
+}
+
+// SelectableText allows a reader to select and copy the text in this element
+// and its label descendants, including formatted Markdown.
+func (e *Element) SelectableText() *Element {
+	e.selectableText = true
+	e.touch(false)
 	return e
 }
 func Button(s string, click func()) *Element {

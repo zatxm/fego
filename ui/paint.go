@@ -550,8 +550,14 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			p.RoundRect(Rect{r.X + r.W - 5, y, 3, thumb}, 2, mix(t.Border, t.Muted, .3))
 		}
 	case kText:
+		if v.textSelect != nil {
+			v.paintTextSelection(p, e)
+		}
 		label(v.labelText(e), r, fg, s.bold, false)
 	case kRichText:
+		if v.textSelect != nil {
+			v.paintTextSelection(p, e)
+		}
 		draw := func(sp Span, text string, x, y float32) {
 			c := fg
 			if sp.Color.A != 0 {
