@@ -61,7 +61,7 @@ func (w *waylandWindow) configureSize() {
 	w.stopFrame()
 	w.releaseBuffers()
 	w.scale, w.pixels, w.offset, w.logical = scale, pixels, offset, logical
-	w.shownFrame = false
+	w.shownFrame, w.released = false, false
 	if w.GPUActive() {
 		ctx := w.graphics.renderer.ctx.(*eglContext)
 		wlEGL.resize(ctx.native, int32(pixels.X), int32(pixels.Y), 0, 0)

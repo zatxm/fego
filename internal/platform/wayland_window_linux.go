@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"os"
 	"strings"
+	"time"
 
 	fonttext "github.com/zatxm/fego/v26/internal/text"
 )
@@ -43,6 +44,9 @@ type waylandWindow struct {
 	buffers                                                             [2]*waylandBuffer
 	front, painting                                                     *waylandBuffer
 	changed                                                             wlDamage
+	direct                                                              bool      // the host repaints any region through PresentDirect
+	released                                                            bool      // the idle frame was given back
+	lastCommit                                                          time.Time // of the last CPU frame
 }
 
 func (b *waylandBackend) Open(o Options, emit func(Event)) (Window, error) {
@@ -187,7 +191,14 @@ func (w *waylandWindow) service() {
 	if w.access != nil {
 		w.access.drain(w.emit)
 	}
-
+	if at := w.idleDeadline(); !at.IsZero() && !time.Now().Before(at) {
+		w.releaseIdle()
+	}
+	if w.released && w.decorDirty && w.canPresent() {
+		// Decorations changed while the frame was released: repaint it all.
+		w.released = false
+		w.emit(Event{Kind: Paint})
+	}
 }
 
 func (w *waylandWindow) setMinimum() {
@@ -341,7 +352,7 @@ func (w *waylandWindow) destroySurface() {
 	wlDrop(w.shell, xdgSurfaceDestroy)
 	wlDrop(w.surface, wlSurfaceDestroy)
 	w.surface, w.shell, w.top, w.decoration, w.viewport, w.fractional, w.token = 0, 0, 0, 0, 0, 0, 0
-	w.configured, w.needsConfigure, w.suspended, w.shownFrame = false, false, false, false
+	w.configured, w.needsConfigure, w.suspended, w.shownFrame, w.released = false, false, false, false, false
 	w.activated, w.serverDecor, w.tiled = false, false, false
 	w.fractionalScale, w.bufferScale = 0, 0
 	w.suggested = image.Point{}

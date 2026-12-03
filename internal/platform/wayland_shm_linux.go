@@ -7,11 +7,37 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 var errWaylandSize = errors.New("Wayland window exceeds pixel budget")
+
+// A background window that stopped updating gives its frame back; the full
+// window costs 4 bytes per pixel, about 15 MiB at 2560×1536. The compositor
+// keeps showing its own copy, and the next frame repaints all content.
+const waylandIdleRelease = 10 * time.Second
+
+// idleDeadline is when an inactive window may release its frame, or zero.
+func (w *waylandWindow) idleDeadline() time.Time {
+	if !w.direct || w.activated || w.front == nil || w.painting != nil || w.frame != 0 || w.closed || w.hidden || w.suspended || w.GPUActive() {
+		return time.Time{}
+	}
+	for _, b := range w.buffers {
+		if b != nil && b.busy {
+			return time.Time{}
+		}
+	}
+	return w.lastCommit.Add(waylandIdleRelease)
+}
+
+func (w *waylandWindow) releaseIdle() {
+	w.releaseBuffers()
+	// Content and decorations are repainted into the next buffer. Without a
+	// shown frame, an activation configure resizes, repainting everything.
+	w.shownFrame, w.released = false, true
+}
 
 type waylandBuffer struct {
 	id           uintptr
@@ -193,6 +219,7 @@ func (w *waylandWindow) commitBuffer() {
 			}
 		}
 	}
+	w.lastCommit = time.Now()
 	w.surfaceRequest(wlSurfaceAttach, buf.id, 0, 0)
 	for _, r := range w.changed.rects[:w.changed.count] {
 		w.surfaceRequest(wlSurfaceDamageBuffer, uintptr(r.Min.X), uintptr(r.Min.Y), uintptr(r.Dx()), uintptr(r.Dy()))
@@ -219,6 +246,12 @@ func (w *waylandWindow) PresentDirect(damage []image.Rectangle, paint func(*imag
 	buf := w.beginBuffer()
 	if buf == nil {
 		return false
+	}
+	w.direct = true
+	if w.front == nil {
+		// A new or released frame has no pixels to keep.
+		damage = []image.Rectangle{buf.content.Rect}
+		w.decorDirty, w.released = true, false
 	}
 	for _, r := range damage {
 		r = r.Intersect(buf.content.Rect)

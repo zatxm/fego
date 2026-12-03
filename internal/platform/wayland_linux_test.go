@@ -163,6 +163,26 @@ func TestWaylandNative(t *testing.T) {
 				if w.front != buf || w.frame == 0 || w.changed.count != 2 {
 					t.Error("partial update did not submit both damage rectangles")
 				}
+				stage = 4
+				go send()
+			case 4:
+				if !w.PresentationReady() {
+					time.AfterFunc(8*time.Millisecond, send)
+					return
+				}
+				// A released idle frame must repaint everything, not only new damage.
+				w.releaseIdle()
+				if w.front != nil || w.buffers != [2]*waylandBuffer{} {
+					t.Error("idle release kept a frame buffer")
+				}
+				var painted []image.Rectangle
+				w.PresentDirect([]image.Rectangle{image.Rect(3, 3, 7, 5)}, func(dst *image.RGBA, r image.Rectangle) {
+					painted = append(painted, r)
+					draw.Draw(dst, r, image.NewUniform(color.RGBA{23, 50, 90, 255}), image.Point{}, draw.Src)
+				})
+				if len(painted) != 1 || painted[0] != w.contentPixels() || w.front == nil || w.released {
+					t.Errorf("repaint after idle release covered %v", painted)
+				}
 				stage = 2
 				w.Hide()
 				if w.front != nil || w.frame != 0 || !w.hidden {
@@ -285,4 +305,32 @@ func TestWaylandEGL(t *testing.T) {
 		}
 	}
 	t.Fatal("Wayland EGL frame did not reach the compositor")
+}
+
+func TestWaylandIdleReleaseDeadline(t *testing.T) {
+	at := time.Now()
+	window := func(change func(*waylandWindow)) *waylandWindow {
+		w := &waylandWindow{direct: true, lastCommit: at}
+		w.buffers[0] = &waylandBuffer{}
+		w.front = w.buffers[0]
+		change(w)
+		return w
+	}
+	if got := window(func(*waylandWindow) {}).idleDeadline(); !got.Equal(at.Add(waylandIdleRelease)) {
+		t.Fatalf("idle background frame deadline %v", got)
+	}
+	for name, change := range map[string]func(*waylandWindow){
+		"focused window":      func(w *waylandWindow) { w.activated = true },
+		"compositor holds it": func(w *waylandWindow) { w.front.busy = true },
+		"frame pending":       func(w *waylandWindow) { w.frame = 1 },
+		"painting":            func(w *waylandWindow) { w.painting = w.front },
+		"partial-only host":   func(w *waylandWindow) { w.direct = false },
+		"already released":    func(w *waylandWindow) { w.front = nil },
+		"hidden or suspended": func(w *waylandWindow) { w.suspended = true },
+		"closed window":       func(w *waylandWindow) { w.closed = true },
+	} {
+		if got := window(change).idleDeadline(); !got.IsZero() {
+			t.Errorf("%s: released at %v", name, got)
+		}
+	}
 }

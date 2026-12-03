@@ -217,9 +217,17 @@ func (b *waylandBackend) Run() error {
 
 // timeout returns the earliest backend timer in milliseconds, or -1.
 func (b *waylandBackend) timeout() int {
-	t, ime := b.input.timeout(), b.ime.timeout()
-	if t < 0 || (ime >= 0 && ime < t) {
-		return ime
+	t := b.input.timeout()
+	earliest := func(ms int) {
+		if ms >= 0 && (t < 0 || ms < t) {
+			t = ms
+		}
+	}
+	earliest(b.ime.timeout())
+	for w := range b.windows {
+		if at := w.idleDeadline(); !at.IsZero() {
+			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+		}
 	}
 	return t
 }
