@@ -93,6 +93,37 @@ func TestWaylandDecorHit(t *testing.T) {
 	}
 }
 
+func TestWaylandDecorOutline(t *testing.T) {
+	for _, scale := range []uint32{120, 160, 240} {
+		px := func(n int) int { return waylandPixels(n, scale) }
+		w := waylandWindow{logical: image.Pt(400, 300), pixels: image.Pt(px(400), px(300)), scale: scale}
+		w.offset = image.Pt(px(wlResizeBorder), px(wlTitleHeight+wlResizeBorder))
+		surface, border := color.RGBA{250, 250, 250, 255}, color.RGBA{229, 229, 229, 255}
+		frame := image.NewRGBA(image.Rectangle{Max: w.pixels})
+		for _, band := range w.decorBands() {
+			w.paintDecorPixels(frame.SubImage(band).(*image.RGBA))
+		}
+		midX, midY := px(200), px(150)
+		for _, tc := range []struct {
+			x, y int
+			want color.RGBA
+		}{
+			{midX, px(1) - 1, border}, {midX, px(1), surface},
+			{px(1) - 1, midY, border}, {px(1), midY, surface},
+			{w.pixels.X - px(1), midY, border}, {w.pixels.X - px(1) - 1, midY, surface},
+			{midX, w.pixels.Y - px(1), border}, {midX, w.pixels.Y - px(1) - 1, surface},
+			{midX, w.offset.Y - 1, border}, {midX, w.offset.Y, color.RGBA{}},
+		} {
+			if got := frame.RGBAAt(tc.x, tc.y); got != tc.want {
+				t.Errorf("scale %d at (%d, %d): got %v, want %v", scale, tc.x, tc.y, got, tc.want)
+			}
+		}
+		if w.decorHit(wlResizeBorder-1, 150) != xdgToplevelResizeEdgeLeft {
+			t.Fatal("the full resize margin must remain interactive")
+		}
+	}
+}
+
 func TestWaylandSurroundingText(t *testing.T) {
 	large := bytes.Repeat([]byte("汉字"), 3000)
 	s, a, c, r := waylandSurrounding(string(large), 3000, 3002, false)

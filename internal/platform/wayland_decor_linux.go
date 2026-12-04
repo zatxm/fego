@@ -163,7 +163,7 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 	if w.serverDecor {
 		return
 	}
-	l, t, b := w.insets()
+	l, t, _ := w.insets()
 	s := func(n int) int { return waylandPixels(n, w.scale) }
 	header := w.offset.Y
 	border, surface, fg, hover := color.RGBA{229, 229, 229, 255}, color.RGBA{250, 250, 250, 255}, color.RGBA{23, 23, 23, 255}, color.RGBA{229, 229, 229, 255}
@@ -177,13 +177,17 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 	}
 	fill := func(r image.Rectangle, c color.RGBA) { draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src) }
 	width, height := w.pixels.X, w.pixels.Y
-	fill(image.Rect(0, 0, width, header), surface)
-	for _, r := range []image.Rectangle{
-		image.Rect(0, 0, width, s(l)), image.Rect(0, header-1, width, header),
-		image.Rect(0, header, s(l), height), image.Rect(width-s(l), header, width, height),
-		image.Rect(0, height-s(b), width, height),
-	} {
-		fill(r, border)
+	for _, r := range w.decorBands() {
+		fill(r, surface)
+	}
+	fill(image.Rect(0, header-1, width, header), border)
+	if l != 0 {
+		// Keep the resize hit area wider than the visible outline.
+		line := max(1, s(1))
+		fill(image.Rect(0, 0, width, line), border)
+		fill(image.Rect(0, line, line, height-line), border)
+		fill(image.Rect(width-line, line, width, height-line), border)
+		fill(image.Rect(0, height-line, width, height), border)
 	}
 	right := w.logical.X - l
 	mid := float64(s((t + l) / 2))
