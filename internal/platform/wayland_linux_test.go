@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/ebitengine/purego"
 )
 
 func TestWaylandFractionalPixels(t *testing.T) {
@@ -113,6 +115,9 @@ func TestWaylandDecorOutline(t *testing.T) {
 			{w.pixels.X - px(1), midY, border}, {w.pixels.X - px(1) - 1, midY, surface},
 			{midX, w.pixels.Y - px(1), border}, {midX, w.pixels.Y - px(1) - 1, surface},
 			{midX, w.offset.Y - 1, border}, {midX, w.offset.Y, color.RGBA{}},
+			{0, 0, color.RGBA{}}, {w.pixels.X - 1, 0, color.RGBA{}},
+			{px(wlCornerRadius), 0, border}, {0, px(wlCornerRadius), border},
+			{0, w.pixels.Y - 1, border},
 		} {
 			if got := frame.RGBAAt(tc.x, tc.y); got != tc.want {
 				t.Errorf("scale %d at (%d, %d): got %v, want %v", scale, tc.x, tc.y, got, tc.want)
@@ -120,6 +125,17 @@ func TestWaylandDecorOutline(t *testing.T) {
 		}
 		if w.decorHit(wlResizeBorder-1, 150) != xdgToplevelResizeEdgeLeft {
 			t.Fatal("the full resize margin must remain interactive")
+		}
+		w.b = &waylandBackend{}
+		w.paintDecor(frame)
+		if frame.RGBAAt(0, 0).A != 0 || frame.RGBAAt(w.pixels.X-1, 0).A != 0 {
+			t.Fatalf("scale %d: ARGB conversion lost transparent corners", scale)
+		}
+		w.maximized = true
+		w.offset = image.Pt(0, px(wlTitleHeight))
+		w.paintDecorPixels(frame)
+		if frame.RGBAAt(0, 0) != surface || frame.RGBAAt(w.pixels.X-1, 0) != surface {
+			t.Fatalf("scale %d: maximized title bar must reach the corners", scale)
 		}
 	}
 }
@@ -249,6 +265,8 @@ func TestWaylandNative(t *testing.T) {
 		}
 		if w.front == nil || w.front.content.Rect != content {
 			t.Error("native backing dimensions differ from client size")
+		} else if !w.serverDecor && !w.maximized && !w.tiled && w.front.img.RGBAAt(0, 0).A != 0 {
+			t.Error("Wayland shared memory frame lost the rounded corner")
 		}
 		if stage == 0 {
 			stage = 1
@@ -326,8 +344,25 @@ func TestWaylandEGL(t *testing.T) {
 			t.Fatal(err)
 		}
 		if frames > 0 && w.frame == 0 {
-			if w.graphics.renderer.size != w.pixels {
+			p := w.graphics.renderer
+			if p.size != w.pixels {
 				t.Error("texture size differs from physical frame size")
+			}
+			if w.cornerRadius() != 0 {
+				ctx := p.ctx.(*eglContext)
+				p.fullDamage = true
+				if !ctx.MakeCurrent() || !ctx.drawBackBuffer(p) {
+					t.Fatal("could not draw the EGL back buffer")
+				}
+				p.bindFramebuffer(0x8ca8, 0) // GL_READ_FRAMEBUFFER
+				var readPixel func(x, y, width, height int32, format, kind uint32, pixel *[4]byte)
+				purego.RegisterFunc(&readPixel, ctx.Proc("glReadPixels"))
+				var corner, center [4]byte
+				readPixel(0, int32(w.pixels.Y-1), 1, 1, 0x1908, 0x1401, &corner)
+				readPixel(int32(w.pixels.X/2), int32(w.pixels.Y-1), 1, 1, 0x1908, 0x1401, &center)
+				if corner[3] != 0 || center[3] != 255 {
+					t.Errorf("EGL back buffer alpha is not rounded: corner %v, center %v", corner, center)
+				}
 			}
 			if !w.SetGPUEnabled(false) || w.GPUActive() {
 				t.Error("could not switch to CPU presentation")

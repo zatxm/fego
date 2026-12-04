@@ -116,7 +116,7 @@ func (b *waylandBackend) registryEvent(_ uintptr, op uint32, raw *uintptr) {
 		if b.shm == 0 {
 			b.shm = bind(1)
 			wlListen(b.shm, func(_ uintptr, op uint32, a *uintptr) {
-				if op == wlShmEvFormat && *a == wlShmFormatXbgr8888 {
+				if op == wlShmEvFormat && *a == wlShmFormatAbgr8888 {
 					b.shmRGBA = true
 				}
 			})

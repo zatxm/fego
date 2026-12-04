@@ -71,6 +71,10 @@ func (w *waylandWindow) configureSize() {
 	opaque := wlNew(w.b.compositor, wlCompositorCreateRegion, "wl_region", 0)
 	if opaque != 0 {
 		wlRequest(opaque, wlRegionAdd, 0, 0, uintptr(logical.X), uintptr(logical.Y))
+		if radius := w.cornerRadius(); radius != 0 {
+			wlRequest(opaque, wlRegionSubtract, 0, 0, uintptr(radius), uintptr(radius))
+			wlRequest(opaque, wlRegionSubtract, uintptr(logical.X-radius), 0, uintptr(radius), uintptr(radius))
+		}
 		wlRequest(w.surface, wlSurfaceSetOpaqueRegion, opaque)
 		wlDrop(opaque, wlRegionDestroy)
 	}

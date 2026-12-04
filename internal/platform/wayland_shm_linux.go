@@ -85,9 +85,9 @@ func (w *waylandWindow) newBuffer(size image.Point, isRGBA bool) (*waylandBuffer
 		unix.Munmap(mem)
 		return nil, errors.New("create Wayland shm pool")
 	}
-	format := uintptr(wlShmFormatXrgb8888)
+	format := uintptr(wlShmFormatArgb8888)
 	if isRGBA {
-		format = wlShmFormatXbgr8888
+		format = wlShmFormatAbgr8888
 	}
 	id := wlNew(pool, wlShmPoolCreateBuffer, "wl_buffer", 0, 0, uintptr(size.X), uintptr(size.Y), uintptr(size.X*4), format)
 	wlDrop(pool, wlShmPoolDestroy)
@@ -267,7 +267,7 @@ func (w *waylandWindow) PresentDirect(damage []image.Rectangle, paint func(*imag
 
 func (w *waylandWindow) finishContent(img *image.RGBA, r image.Rectangle) {
 	if !w.b.shmRGBA {
-		// wl_shm always supports XRGB. Convert only newly painted pixels when
+		// wl_shm always supports ARGB. Convert only newly painted pixels when
 		// the compositor does not advertise the Go RGBA byte layout.
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			row := img.Pix[img.PixOffset(r.Min.X, y):img.PixOffset(r.Max.X, y)]

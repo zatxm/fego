@@ -14,6 +14,7 @@ import (
 const (
 	wlTitleHeight  = 34
 	wlResizeBorder = 5
+	wlCornerRadius = 10
 	wlTitleButton  = 38
 	decorOutside   = -7 - iota
 	decorTitle
@@ -33,6 +34,13 @@ func (w *waylandWindow) insets() (side, top, bottom int) {
 		return 0, wlTitleHeight, 0
 	}
 	return wlResizeBorder, wlResizeBorder + wlTitleHeight, wlResizeBorder
+}
+
+func (w *waylandWindow) cornerRadius() int {
+	if w.serverDecor || w.maximized || w.tiled {
+		return 0
+	}
+	return min(wlCornerRadius, w.logical.X/2)
 }
 
 func (w *waylandWindow) decorHit(x, y float32) int {
@@ -188,6 +196,7 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 		fill(image.Rect(0, line, line, height-line), border)
 		fill(image.Rect(width-line, line, width, height-line), border)
 		fill(image.Rect(0, height-line, width, height), border)
+		paintWaylandTopCorners(dst, width, min(width/2, s(w.cornerRadius())), line, surface, border)
 	}
 	right := w.logical.X - l
 	mid := float64(s((t + l) / 2))
@@ -229,6 +238,27 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 	}
 }
 
+func paintWaylandTopCorners(dst *image.RGBA, width, radius, line int, surface, border color.RGBA) {
+	for y := max(0, dst.Rect.Min.Y); y < min(radius, dst.Rect.Max.Y); y++ {
+		dy := float64(radius-y) - .5
+		for x := 0; x < radius; x++ {
+			dx := float64(radius-x) - .5
+			edge := float64(radius) + .5 - math.Sqrt(dx*dx+dy*dy)
+			outer := min(1, max(0, edge))
+			inner := min(1, max(0, edge-float64(line)))
+			stroke := outer - inner
+			c := color.RGBA{
+				R: uint8(float64(surface.R)*inner + float64(border.R)*stroke + .5),
+				G: uint8(float64(surface.G)*inner + float64(border.G)*stroke + .5),
+				B: uint8(float64(surface.B)*inner + float64(border.B)*stroke + .5),
+				A: uint8(255*outer + .5),
+			}
+			dst.SetRGBA(x, y, c)
+			dst.SetRGBA(width-1-x, y, c)
+		}
+	}
+}
+
 func (w *waylandWindow) decorBands() [4]image.Rectangle {
 	if w.serverDecor {
 		return [4]image.Rectangle{}
@@ -246,7 +276,10 @@ func (w *waylandWindow) paintDecor(dst *image.RGBA) {
 		if !w.b.shmRGBA {
 			for y := r.Min.Y; y < r.Max.Y; y++ {
 				row := dst.Pix[dst.PixOffset(r.Min.X, y):dst.PixOffset(r.Max.X, y)]
-				xCopyBGRX(row, row)
+				// ARGB needs red and blue swapped while keeping the corner alpha.
+				for x := 0; x < len(row); x += 4 {
+					row[x], row[x+2] = row[x+2], row[x]
+				}
 			}
 		}
 		w.changed.add(r)

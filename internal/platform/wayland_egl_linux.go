@@ -64,7 +64,8 @@ func (w *waylandWindow) newGPUContext() (glContext, error) {
 	if egl.bindAPI(0x30a2) == 0 {
 		return nil, errors.New("EGL OpenGL API unavailable")
 	}
-	attributes := [...]int32{0x3033, 4, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038}
+	// EGL_ALPHA_SIZE keeps the rounded corners transparent after swapping.
+	attributes := [...]int32{0x3033, 4, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038}
 	var config uintptr
 	var count int32
 	if egl.chooseConfig(display, &attributes[0], &config, 1, &count) == 0 || count == 0 {
