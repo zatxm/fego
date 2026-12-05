@@ -1,12 +1,32 @@
 package ui
 
 import (
+	"bytes"
 	"math"
 	"slices"
 	"testing"
 
 	"github.com/zatxm/fego/v26"
 )
+
+func TestPaginationTotalsFitAtDisplayScale(t *testing.T) {
+	pager := PaginationWithTotal(120, 2345, 678901, nil).Justify(Start)
+	counts := pager.children[len(pager.children)-1].children[1]
+	theme := Light
+	theme.FontSize = 13
+	tester := NewDocumentTester(View(Column(pager)).Theme(theme), 1500, 104)
+	defer tester.Close()
+	for _, scale := range []float32{1, 1.25, 1.33, 1.5, 1.67, 1.75, 2, 2.25, 2.5} {
+		counts.Width(0)
+		tester.Scale = scale
+		tester.Send(fego.Event{Kind: fego.Resize})
+		actual := tester.Snapshot()
+		counts.Width(counts.Bounds().W + 32)
+		if !bytes.Equal(actual.Pix, tester.Snapshot().Pix) {
+			t.Errorf("pagination totals are clipped at display scale %g", scale)
+		}
+	}
+}
 
 func TestPaginationNavigation(t *testing.T) {
 	var changes []int

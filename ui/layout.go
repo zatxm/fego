@@ -46,7 +46,14 @@ func (v *view) measure(e *Element) (w, h float32) {
 			}
 		}
 	case kText:
-		w, h = v.text.Measure(v.labelText(e), font, s.bold)
+		label := v.labelText(e)
+		w, h = v.text.Measure(label, font, s.bold)
+		if label != "" && v.scale > 0 && v.scale != 1 {
+			// Match the glyph advances used to paint at the window's scale.
+			// Leave one device pixel for rasterization at fractional positions.
+			advance, _ := v.text.Measure(label, font*v.scale, s.bold)
+			w = (advance + 1) / v.scale
+		}
 	case kRichText:
 		if rw := e.richWrap; rw != nil && rw.width > 0 {
 			w, h = rw.width, rw.height
