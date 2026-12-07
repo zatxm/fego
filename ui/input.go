@@ -539,12 +539,15 @@ func (e *Element) rowPixels(row int, scale float32) image.Rectangle {
 }
 
 func scrollbar(e *Element) (track, thumb Rect) {
-	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && !(e.multiline && e.readOnly) && e.rowCount() == 0 {
+	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && e.inputWrap == nil && !(e.multiline && e.readOnly) && e.rowCount() == 0 {
 		return
 	}
 	header := e.headerHeight()
 	track = Rect{e.rect.X + e.rect.W - 9, e.rect.Y + header, 9, max(0, e.rect.H-header)}
-	if e.kind == kEditor || e.multiline && e.readOnly {
+	if e.virtual != nil && e.virtual.options.ScrollbarLeft {
+		track.X = e.rect.X
+	}
+	if e.kind == kEditor || e.inputWrap != nil || e.multiline && e.readOnly {
 		track.Y += 4
 		track.H = max(0, track.H-8)
 	}
@@ -939,6 +942,9 @@ func (v *view) inputInner(e *Element) Rect {
 		inner.X += 40
 		inner.W -= 40
 	}
+	if e.inputWrap != nil {
+		inner.W = max(1, inner.W-3)
+	}
 	return inner
 }
 func (v *view) textPosition(e *Element, x, y float32) int {
@@ -948,6 +954,14 @@ func (v *view) textPosition(e *Element, x, y float32) int {
 	inner := v.inputInner(e)
 	font := v.font(e)
 	row := max(0, int((y-inner.Y+e.scroll)/v.inputLineHeight(font)))
+	if e.inputWrap != nil {
+		lines := v.inputVisualLines(e, inner.W, font)
+		if row >= len(lines) {
+			return utf8.RuneCountInString(e.text)
+		}
+		line := lines[row]
+		return line.rune + v.text.Hit(e.text[line.start:line.end], font*v.scale, e.style.bold, (x-inner.X)*v.scale)
+	}
 	hitX := (x - inner.X + e.scrollX) * v.scale
 	if e.kind == kEditor {
 		s := e.sourceIndex()
@@ -999,6 +1013,14 @@ func (v *view) caretPosition(e *Element, inner Rect) (float32, float32) {
 		part := e.text[line.pos : line.pos+runeByteOffset(e.text[line.pos:], e.cursor-line.rune)]
 		return inner.X + v.inputAdvance(part, font) - e.scrollX, inner.Y + float32(s.visual(i))*lineH - e.scroll
 	}
+	if e.inputWrap != nil {
+		lines := v.inputVisualLines(e, inner.W, font)
+		row := inputVisualRow(lines, e.cursor)
+		line := lines[row]
+		part := e.text[line.start:line.end]
+		x := v.wrappedAdvance(e, part[:runeByteOffset(part, e.cursor-line.rune)], font)
+		return inner.X + x, inner.Y + float32(row)*lineH - e.scroll
+	}
 	prefix := e.text[:runeByteOffset(e.text, e.cursor)]
 	row := strings.Count(prefix, "\n")
 	prefix = prefix[strings.LastIndexByte(prefix, '\n')+1:]
@@ -1029,7 +1051,9 @@ func (v *view) updateCaret() {
 	inner := v.inputInner(e)
 	x, y := v.caretPosition(e, inner)
 	previous := e.scrollX
-	if x > inner.X+inner.W-2 {
+	if e.inputWrap != nil {
+		e.own().scrollX = 0
+	} else if x > inner.X+inner.W-2 {
 		e.own().scrollX += x - (inner.X + inner.W - 2)
 	} else if x < inner.X {
 		e.own().scrollX = max(0, e.scrollX-(inner.X-x))
@@ -1129,6 +1153,14 @@ func (v *view) replaceSelection(e *Element, text string) {
 }
 func (v *view) edited(e *Element, previousText string) {
 	e.scroll = min(e.scroll, e.maxScroll())
+	v.revealInputCaret(e)
+	e.touchInputText(previousText, false)
+	v.updateCaret()
+	if e.onChange != nil {
+		e.onChange(e.text)
+	}
+}
+func (v *view) revealInputCaret(e *Element) {
 	if e.multiline {
 		inner := v.inputInner(e)
 		_, y := v.caretPosition(e, inner)
@@ -1139,12 +1171,8 @@ func (v *view) edited(e *Element, previousText string) {
 			e.scroll = min(e.maxScroll(), e.scroll+y+lineH-inner.Y-inner.H)
 		}
 	}
-	e.touchInputText(previousText, false)
-	v.updateCaret()
-	if e.onChange != nil {
-		e.onChange(e.text)
-	}
 }
+
 func (v *view) editKey(e *Element, ev fego.Event) {
 	if e.readOnly {
 		if ev.Control || ev.Super {
@@ -1304,6 +1332,9 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 		if index != nil {
 			v.revealEditorCaret(e)
 		} else {
+			if e.inputWrap != nil {
+				v.revealInputCaret(e)
+			}
 			e.touch(false)
 		}
 		v.updateCaret()

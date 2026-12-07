@@ -31,6 +31,8 @@ type VirtualListOptions struct {
 	// Headers contains the sorted indices of section headers.
 	Headers     []int
 	MultiSelect bool
+	// ScrollbarLeft places the scrollbar and its gutter to the left of the rows.
+	ScrollbarLeft bool
 	// Reorder moves the selected indices before the given index in the original
 	// order. Update the data and call Refresh from the callback.
 	Reorder func(indices []int, before int)
@@ -399,6 +401,10 @@ func (l *VirtualListView) layout(v *view, r, clip Rect, remeasure bool) {
 	}
 	for ; end < min(l.options.Count, visibleEnd+2); end++ {
 		l.measureRow(v, end, remeasure)
+	}
+	if l.options.ScrollbarLeft && l.maxScroll() > 0 {
+		r.X += 9
+		r.W = max(0, r.W-9)
 	}
 	bodyClip := clip
 	var pinnedBox Rect

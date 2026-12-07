@@ -159,6 +159,7 @@ type Element struct {
 type widget struct {
 	busy                                                *busyIndicator
 	editor                                              *editorState
+	inputWrap                                           *inputWrap
 	wrap                                                *wrappedLabel
 	placeholder, floatingLabel                          string
 	checked, multiline, password, currentPage, readOnly bool

@@ -526,7 +526,11 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		}
 		if e.maxScroll() > 0 {
 			_, thumb := scrollbar(e)
-			p.RoundRect(Rect{thumb.X + 5, thumb.Y, 3, thumb.H}, 2, t.Border)
+			offset := float32(5)
+			if e.virtual.options.ScrollbarLeft {
+				offset = 3
+			}
+			p.RoundRect(Rect{thumb.X + offset, thumb.Y, 3, thumb.H}, 2, t.Border)
 		}
 	case kBox, kVirtualRow:
 		if e.busy != nil {
@@ -649,25 +653,29 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			password = false
 			ink = t.Muted
 		}
-		v.paintSelection(p, e, inner, font)
-		lineH := v.inputLineHeight(font)
-		i := 0
-		for line := range strings.SplitSeq(text, "\n") {
-			y := inner.Y + float32(i)*lineH - e.scroll
-			if y > inner.Y+inner.H {
-				break
+		if e.inputWrap != nil && e.text != "" {
+			v.paintWrappedInput(p, e, inner, font, ink)
+		} else {
+			v.paintSelection(p, e, inner, font)
+			lineH := v.inputLineHeight(font)
+			i := 0
+			for line := range strings.SplitSeq(text, "\n") {
+				y := inner.Y + float32(i)*lineH - e.scroll
+				if y > inner.Y+inner.H {
+					break
+				}
+				if y+lineH >= inner.Y {
+					p.Label(inputDisplayLine(line, password), inner.X-e.scrollX, y, font, ink, false)
+				}
+				i++
 			}
-			if y+lineH >= inner.Y {
-				p.Label(inputDisplayLine(line, password), inner.X-e.scrollX, y, font, ink, false)
-			}
-			i++
 		}
 		if v.focused == e && !e.readOnly {
 			x, y := v.caretPosition(e, inner)
 			p.Rect(v.inputCaretRect(e, x, y), t.Accent)
 		}
 		v.paintPreedit(p, e, inner, font, fg)
-		if e.multiline && e.readOnly && e.maxScroll() > 0 {
+		if e.multiline && (e.readOnly || e.inputWrap != nil) && e.maxScroll() > 0 {
 			p.clip = fieldClip
 			_, thumb := scrollbar(e)
 			p.RoundRect(Rect{thumb.X + 3, thumb.Y, 3, thumb.H}, 2, mix(t.Border, t.Muted, .3))

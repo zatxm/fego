@@ -166,6 +166,9 @@ func (v *view) layout(e *Element, r, clip Rect) {
 	} else if e.richWrap != nil {
 		v.reflowRich(e, r.W)
 	}
+	if e.inputWrap != nil {
+		e.scroll = min(e.scroll, e.maxScroll())
+	}
 	s := &e.style
 	inner := e.innerRect()
 	if e.kind == kVirtualList {
@@ -428,6 +431,8 @@ func (e *Element) maxScroll() float32 {
 		lines := 1
 		if e.kind == kEditor {
 			lines = e.sourceIndex().visibleCount()
+		} else if e.inputWrap != nil && e.view != nil {
+			lines = len(e.view.inputVisualLines(e, e.view.inputInner(e).W, font))
 		} else {
 			lines = strings.Count(e.text, "\n") + 1
 		}
