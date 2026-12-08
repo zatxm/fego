@@ -16,6 +16,7 @@ type inputWrap struct {
 	text        string
 	width, font float32
 	bold        bool
+	fitContent  bool
 	lines       []inputVisualLine
 }
 
@@ -25,6 +26,26 @@ func WrappedTextArea(s string) *Element {
 	e := TextArea(s)
 	e.own().inputWrap = &inputWrap{width: -1}
 	return e
+}
+
+// FitTextArea wraps text and leaves scrolling to its parent. Use
+// WrappedContentHeight after layout to size the input to its content.
+func FitTextArea(s string) *Element {
+	e := WrappedTextArea(s)
+	e.inputWrap.fitContent = true
+	return e
+}
+
+// WrappedContentHeight reports the fitted height of a mounted wrapped text
+// area at its current width, including the text insets.
+func (e *Element) WrappedContentHeight() float32 {
+	v := e.view
+	if v == nil || v.scale <= 0 || e.inputWrap == nil || e.rect.W <= 0 {
+		return 0
+	}
+	font := v.font(e)
+	lines := v.inputVisualLines(e, v.inputInner(e).W, font)
+	return 20 + float32(len(lines))*v.inputLineHeight(font)
 }
 
 func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLine {
@@ -78,10 +99,12 @@ func (v *view) paintWrappedInput(p *Painter, e *Element, inner Rect, font float3
 	lines := v.inputVisualLines(e, inner.W, font)
 	start, end := min(e.cursor, e.anchor), max(e.cursor, e.anchor)
 	lineH := v.inputLineHeight(font)
-	first := max(0, int(e.scroll/lineH))
+	clipTop := max(inner.Y, float32(p.clip.Min.Y)/p.scale)
+	clipBottom := min(inner.Y+inner.H, float32(p.clip.Max.Y)/p.scale)
+	first := max(0, int((clipTop-inner.Y+e.scroll)/lineH))
 	for row := first; row < len(lines); row++ {
 		y := inner.Y + float32(row)*lineH - e.scroll
-		if y >= inner.Y+inner.H {
+		if y >= clipBottom {
 			break
 		}
 		line := lines[row]

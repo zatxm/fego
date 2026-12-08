@@ -413,6 +413,9 @@ func (e *Element) headerHeight() float32 {
 	return 0
 }
 func (e *Element) maxScroll() float32 {
+	if e.inputWrap != nil && e.inputWrap.fitContent {
+		return 0
+	}
 	if e.kind == kVirtualList {
 		return max(0, float32(e.virtual.top(e.virtual.options.Count))-e.rect.H+e.style.padding[0]+e.style.padding[2])
 	}

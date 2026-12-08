@@ -57,3 +57,18 @@ func TestVirtualListLeftScrollbarWithEditor(t *testing.T) {
 		t.Fatal("clicking the left scrollbar did not scroll to the end")
 	}
 }
+
+func TestFitTextAreaReportsContentHeightWithoutInternalScroll(t *testing.T) {
+	input := FitTextArea(strings.Repeat("换行测试 wrapped text ", 12)).Width(168).Height(48)
+	tt := NewTester(Column(input).AlignItems(Start).Fill(), 460, 360)
+	defer tt.Close()
+	height := input.WrappedContentHeight()
+	if height <= input.Bounds().H || input.maxScroll() != 0 {
+		t.Fatalf("wanted a growing input with no internal scroll, height=%v scroll=%v", height, input.maxScroll())
+	}
+	input.Width(360)
+	tt.Step()
+	if wider := input.WrappedContentHeight(); wider >= height || wider <= input.Bounds().H {
+		t.Fatalf("width change should reduce the required height: %v -> %v", height, wider)
+	}
+}
