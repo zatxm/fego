@@ -3,7 +3,6 @@ package ui
 import (
 	"encoding/binary"
 	"image"
-	"image/color"
 	"image/draw"
 	"math"
 	"slices"
@@ -58,7 +57,12 @@ func (s *Path) CubicTo(x1, y1, x2, y2, x, y float32) {
 }
 func (s *Path) Close() { s.add('Z') }
 
-var pathRasterizers = sync.Pool{New: func() any { return new(vector.Rasterizer) }}
+type fillScratch struct {
+	raster vector.Rasterizer
+	mask   image.Alpha
+}
+
+var fillScratches = sync.Pool{New: func() any { return new(fillScratch) }}
 
 // FillPath fills the path with the non-zero winding rule.
 func (p *Painter) FillPath(s *Path, ink Color) {
@@ -67,25 +71,32 @@ func (p *Painter) FillPath(s *Path, ink Color) {
 	}
 	x0, y0 := (p.originX+s.min.X)*p.scale, (p.originY+s.min.Y)*p.scale
 	x1, y1 := (p.originX+s.max.X)*p.scale, (p.originY+s.max.Y)*p.scale
-	clip := p.clip.Intersect(p.dst.Bounds())
-	clip.Min.X = int(max(float32(clip.Min.X), float32(math.Floor(float64(x0)))))
-	clip.Min.Y = int(max(float32(clip.Min.Y), float32(math.Floor(float64(y0)))))
-	clip.Max.X = int(min(float32(clip.Max.X), float32(math.Ceil(float64(x1)))))
-	clip.Max.Y = int(min(float32(clip.Max.Y), float32(math.Ceil(float64(y1)))))
-	if clip.Empty() {
+	dstClip := p.clip.Intersect(p.dst.Bounds())
+	if dstClip.Empty() {
 		return
 	}
-	raster := pathRasterizers.Get().(*vector.Rasterizer)
-	defer pathRasterizers.Put(raster)
+	clip := p.dst.Bounds()
+	clip.Min.X = int(max(float32(clip.Min.X), float32(math.Floor(float64(x0)))))
+	clip.Min.Y = int(max(float32(dstClip.Min.Y), float32(math.Floor(float64(y0)))))
+	clip.Max.X = int(min(float32(clip.Max.X), float32(math.Ceil(float64(x1)))))
+	clip.Max.Y = int(min(float32(dstClip.Max.Y), float32(math.Ceil(float64(y1)))))
+	if clip.Empty() || clip.Max.X <= dstClip.Min.X || clip.Min.X >= dstClip.Max.X {
+		return
+	}
+	fs := fillScratches.Get().(*fillScratch)
+	defer fillScratches.Put(fs)
 	rows := max(1, regionBandBytes/(4*clip.Dx()))
 	for y := clip.Min.Y; y < clip.Max.Y; y += rows {
-		p.fillPathBand(raster, s, ink, image.Rect(clip.Min.X, y, clip.Max.X, min(clip.Max.Y, y+rows)))
+		p.fillPathBand(fs, s, ink, image.Rect(clip.Min.X, y, clip.Max.X, min(clip.Max.Y, y+rows)))
 	}
 	p.solid = image.Rectangle{}
 }
 
-func (p *Painter) fillPathBand(raster *vector.Rasterizer, s *Path, ink Color, clip image.Rectangle) {
-	raster.Reset(clip.Dx(), clip.Dy())
+func (p *Painter) fillPathBand(fs *fillScratch, s *Path, ink Color, clip image.Rectangle) {
+	raster := &fs.raster
+	w, h := clip.Dx(), clip.Dy()
+	raster.Reset(w, h)
+	raster.DrawOp = draw.Src
 	originX, originY := p.originX*p.scale-float32(clip.Min.X), p.originY*p.scale-float32(clip.Min.Y)
 	open := false
 	for _, cmd := range s.commands {
@@ -113,7 +124,17 @@ func (p *Painter) fillPathBand(raster *vector.Rasterizer, s *Path, ink Color, cl
 	if open {
 		raster.ClosePath()
 	}
-	raster.Draw(p.dst, clip, image.NewUniform(color.NRGBA(ink)), image.Point{})
+	n := w * h
+	if cap(fs.mask.Pix) < n {
+		fs.mask.Pix = make([]byte, n)
+	} else {
+		clear(fs.mask.Pix[:n])
+		fs.mask.Pix = fs.mask.Pix[:n]
+	}
+	fs.mask.Stride = w
+	fs.mask.Rect = image.Rect(0, 0, w, h)
+	raster.Draw(&fs.mask, fs.mask.Rect, image.Opaque, image.Point{})
+	p.blendMask(&fs.mask, clip.Min, ink)
 }
 
 type strokePoint struct {
@@ -160,11 +181,14 @@ type strokeKey struct {
 type strokeMask struct {
 	commands []pathCommand
 	mask     *image.Alpha
+	bytes    int
 }
 
 var strokeCache struct {
 	sync.Mutex
 	masks map[strokeKey]*strokeMask
+	order []strokeKey
+	head  int
 	bytes int
 }
 
@@ -235,14 +259,37 @@ func (p *Painter) StrokePath(s *Path, width float32, ink Color) {
 		}
 		b.rasterize(mask)
 		if mask != &b.mask {
-			strokeCache.Lock()
-			if strokeCache.masks == nil || strokeCache.bytes+len(mask.Pix) > strokeCacheBytes {
-				strokeCache.masks = make(map[strokeKey]*strokeMask)
-				strokeCache.bytes = 0
+			entryBytes := len(mask.Pix) + len(s.commands)*int(unsafe.Sizeof(pathCommand{}))
+			if entryBytes <= strokeCacheBytes {
+				strokeCache.Lock()
+				if strokeCache.masks == nil {
+					strokeCache.masks = make(map[strokeKey]*strokeMask)
+					strokeCache.order = strokeCache.order[:0]
+					strokeCache.head = 0
+					strokeCache.bytes = 0
+				} else if old := strokeCache.masks[key]; old != nil {
+					strokeCache.bytes -= old.bytes
+				}
+				for strokeCache.bytes+entryBytes > strokeCacheBytes && strokeCache.head < len(strokeCache.order) {
+					evict := strokeCache.order[strokeCache.head]
+					strokeCache.head++
+					if old := strokeCache.masks[evict]; old != nil {
+						delete(strokeCache.masks, evict)
+						strokeCache.bytes -= old.bytes
+					}
+				}
+				if strokeCache.head > 64 && strokeCache.head >= len(strokeCache.order)/2 {
+					n := copy(strokeCache.order, strokeCache.order[strokeCache.head:])
+					strokeCache.order = strokeCache.order[:n]
+					strokeCache.head = 0
+				}
+				if _, exists := strokeCache.masks[key]; !exists {
+					strokeCache.order = append(strokeCache.order, key)
+				}
+				strokeCache.masks[key] = &strokeMask{slices.Clone(s.commands), mask, entryBytes}
+				strokeCache.bytes += entryBytes
+				strokeCache.Unlock()
 			}
-			strokeCache.masks[key] = &strokeMask{slices.Clone(s.commands), mask}
-			strokeCache.bytes += len(mask.Pix) + len(s.commands)*int(unsafe.Sizeof(pathCommand{}))
-			strokeCache.Unlock()
 		}
 	}
 	p.blendMask(mask, image.Pt(int(bx), int(by)), ink)

@@ -3,6 +3,7 @@ package ui
 import (
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 )
 
@@ -27,10 +28,12 @@ type Chart struct {
 	count                       int
 	hasData                     bool
 	// Reduced shapes are reused by every paint band until data or plot changes.
-	version  uint64
-	traceKey chartTraceKey
-	traces   [][]tracePoint
-	barRects [][]Rect
+	version    uint64
+	traceKey   chartTraceKey
+	traces     [][]tracePoint
+	barRects   [][]Rect
+	tipRect    Rect
+	hasTipRect bool
 }
 
 type chartTraceKey struct {
@@ -79,10 +82,109 @@ func (c *Chart) sampleAt(x, y float32) int {
 	return int(math.Round(progress * float64(c.count-1)))
 }
 
+func (c *Chart) activeSample() int {
+	if c.hoveredIndex >= 0 {
+		return c.hoveredIndex
+	}
+	return c.selectedIndex
+}
+
+func (c *Chart) activeX(index int) float32 {
+	if c.bars {
+		groups := c.barGroups(c.plot)
+		step := c.plot.W / float32(groups)
+		return c.plot.X + (float32(index*groups/c.count)+.5)*step
+	}
+	return c.x(index, c.plot)
+}
+
+func (c *Chart) activeMarkRect(index int) Rect {
+	if c.bars {
+		groups := c.barGroups(c.plot)
+		step := c.plot.W / float32(groups)
+		ax := c.plot.X + (float32(index*groups/c.count)+.5)*step
+		return Rect{ax - step/2 - 1, c.plot.Y - 1, step + 2, c.plot.H + 2}
+	}
+	ax := c.x(index, c.plot)
+	return Rect{ax - 6, c.plot.Y - 6, 12, c.plot.H + 12}
+}
+
+func (c *Chart) tooltipEntries(active int, theme Theme, dst *[8]chartTooltipEntry) []chartTooltipEntry {
+	k := 0
+	for i, series := range c.series {
+		if active >= len(series.Values) || !finiteValue(series.Values[active]) {
+			continue
+		}
+		name := series.Name
+		if name == "" {
+			name = "Value"
+			if len(c.series) > 1 {
+				name += " " + strconv.Itoa(i+1)
+			}
+		}
+		dst[k] = chartTooltipEntry{name, strconv.FormatFloat(series.Values[active], 'g', 6, 64), chartInk(theme, series.Color, i)}
+		k++
+		if k == len(dst) {
+			break
+		}
+	}
+	return dst[:k]
+}
+
+func (c *Chart) damageSampleChange(oldActive, newActive int, touchAccess bool) {
+	v := c.view
+	if v == nil {
+		return
+	}
+	if touchAccess {
+		v.accessDirty = true
+	}
+	if v.needsLayout || v.size.Empty() || !c.hasData || c.plot.W <= 0 || c.plot.H <= 0 || !c.hasTipRect {
+		v.repaint(c.Element, false)
+		return
+	}
+	v.scrolling = nil
+	clip := c.clip.pixels(v.scale)
+	damageLocal := func(r Rect) {
+		if r.W <= 0 || r.H <= 0 {
+			return
+		}
+		r.X += c.rect.X
+		r.Y += c.rect.Y
+		v.damage(r.pixels(v.scale).Inset(-1).Intersect(clip))
+	}
+	if oldActive != newActive {
+		if oldActive >= 0 && oldActive < c.count {
+			damageLocal(c.activeMarkRect(oldActive))
+		}
+		if newActive >= 0 && newActive < c.count {
+			damageLocal(c.activeMarkRect(newActive))
+		}
+	}
+	oldTip := c.tipRect
+	var nextTip Rect
+	if newActive >= 0 && newActive < c.count {
+		var entries [8]chartTooltipEntry
+		if list := c.tooltipEntries(newActive, v.theme, &entries); len(list) != 0 {
+			lp := Painter{bounds: Rect{W: c.rect.W, H: c.rect.H}, text: v.text, mono: &v.mono, theme: v.theme}
+			nextTip = chartTooltipBox(&lp, c.activeX(newActive), c.plot.Y+4, strconv.Itoa(newActive), list)
+		}
+	}
+	c.tipRect = nextTip
+	if oldTip.W > 0 && oldTip.H > 0 {
+		damageLocal(Rect{oldTip.X - 6, oldTip.Y - 4, oldTip.W + 12, oldTip.H + 12})
+	}
+	if nextTip.W > 0 && nextTip.H > 0 {
+		damageLocal(Rect{nextTip.X - 6, nextTip.Y - 4, nextTip.W + 12, nextTip.H + 12})
+	}
+	v.host.Invalidate()
+}
+
 func (c *Chart) selectSample(index int) {
 	if index >= 0 && index < c.count && index != c.selectedIndex {
+		oldActive := c.activeSample()
 		c.selectedIndex = index
-		c.Element.touch(false)
+		c.damageSampleChange(oldActive, c.activeSample(), true)
 		if c.onSample != nil {
 			c.onSample(index)
 		}
@@ -111,10 +213,9 @@ func newChart(bars bool, series []Series) *Chart {
 	c.Element.own().onNavigate = c.navigateSample
 	c.Element.own().onHover = func(x, y float32) {
 		if i := c.sampleAt(x, y); i != c.hoveredIndex {
+			oldActive := c.activeSample()
 			c.hoveredIndex = i
-			if c.view != nil {
-				c.view.repaint(c.Element, false)
-			}
+			c.damageSampleChange(oldActive, c.activeSample(), false)
 		}
 	}
 	return c.SetSeries(series...)
@@ -211,8 +312,13 @@ func (c *Chart) SetSeries(series ...Series) *Chart {
 			v.damage(plot.intersect(c.clip).pixels(v.scale))
 			v.host.Invalidate()
 		} else {
+			c.hasTipRect = false
+			c.tipRect = Rect{}
 			v.repaint(c.Element, false)
 		}
+	} else {
+		c.hasTipRect = false
+		c.tipRect = Rect{}
 	}
 	return c
 }
@@ -297,10 +403,22 @@ func (c *Chart) paintChart(p *Painter) {
 	if c.bars {
 		radius = min(4, c.barWidth(plot)/3)
 	}
+	clipMinX := float32(p.clip.Min.X)/p.scale - p.originX
+	clipMaxX := float32(p.clip.Max.X)/p.scale - p.originX
+	barPad := 1/p.scale + 1
 	for i, series := range c.series {
 		ink := chartInk(p.theme, series.Color, i)
 		if c.bars {
-			for _, r := range c.barRects[i] {
+			rects := c.barRects[i]
+			start := 0
+			if clipMinX > plot.X && len(rects) > 0 {
+				start = sort.Search(len(rects), func(j int) bool { return rects[j].X+rects[j].W+barPad >= clipMinX })
+			}
+			for j := start; j < len(rects); j++ {
+				r := rects[j]
+				if r.X-barPad > clipMaxX {
+					break
+				}
 				p.RoundRect(r, radius, ink)
 			}
 		} else {
@@ -309,7 +427,7 @@ func (c *Chart) paintChart(p *Painter) {
 				fill.A = uint8(int(fill.A) * 2 / 5)
 				p.FillPath(&c.areaPaths[i], fill)
 			}
-			paintTrace(p, c.traces[i], ink)
+			paintTrace(p, c.traces[i], ink, clipMinX, clipMaxX, clipMinX > plot.X)
 			if hasActive && active < len(series.Values) && finiteValue(series.Values[active]) {
 				y := c.y(series.Values[active], plot)
 				p.Circle(activeX, y, 5, p.theme.Surface)
@@ -317,28 +435,12 @@ func (c *Chart) paintChart(p *Painter) {
 			}
 		}
 	}
+	c.hasTipRect = true
+	c.tipRect = Rect{}
 	if hasActive {
 		var entries [8]chartTooltipEntry
-		k := 0
-		for i, series := range c.series {
-			if active >= len(series.Values) || !finiteValue(series.Values[active]) {
-				continue
-			}
-			name := series.Name
-			if name == "" {
-				name = "Value"
-				if len(c.series) > 1 {
-					name += " " + strconv.Itoa(i+1)
-				}
-			}
-			entries[k] = chartTooltipEntry{name, strconv.FormatFloat(series.Values[active], 'g', 6, 64), chartInk(p.theme, series.Color, i)}
-			k++
-			if k == len(entries) {
-				break
-			}
-		}
-		if k != 0 {
-			drawChartTooltip(p, activeX, plot.Y+4, strconv.Itoa(active), entries[:k])
+		if list := c.tooltipEntries(active, p.theme, &entries); len(list) != 0 {
+			c.tipRect = drawChartTooltip(p, activeX, plot.Y+4, strconv.Itoa(active), list)
 		}
 	}
 }
@@ -416,10 +518,25 @@ func (c *Chart) x(index int, plot Rect) float32 {
 	return plot.X + plot.W*float32(index)/float32(c.count-1)
 }
 
-func paintTrace(p *Painter, trace []tracePoint, ink Color) {
+func paintTrace(p *Painter, trace []tracePoint, ink Color, minX, maxX float32, clippedLeft bool) {
+	pad := float32(2.5) + 1/p.scale
+	start := 0
+	if clippedLeft && len(trace) > 0 {
+		start = sort.Search(len(trace), func(i int) bool { return trace[i].x+pad >= minX })
+		if start == len(trace) {
+			return
+		}
+		if start > 0 {
+			start--
+		}
+	}
 	var previous tracePoint
-	for i, point := range trace {
-		if point.connect {
+	for i := start; i < len(trace); i++ {
+		point := trace[i]
+		if i > start && point.x-pad > maxX && previous.x-pad > maxX {
+			break
+		}
+		if i > start && point.connect {
 			p.Line(previous.x, previous.y, point.x, point.y, 2, ink)
 		}
 		if !point.connect && (i+1 == len(trace) || !trace[i+1].connect) {

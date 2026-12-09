@@ -47,7 +47,20 @@ func (v *view) paintBusy(p *Painter, e *Element, r Rect, ink Color) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
 		p.Line(cx+(radius-2)*x, cy+(radius-2)*y, cx+radius*x, cy+radius*y, 1.8, c)
 	}
-	if clock, ok := v.host.(animationClock); ok && b.cancel == nil {
+	if fc, ok := v.host.(frameClock); ok && b.cancel == nil {
+		lastTick := time.Now()
+		b.cancel = fc.OnFrame(func(now time.Time) {
+			if e.view != v || e.busy != b {
+				b.stop()
+				return
+			}
+			if now.Sub(lastTick) >= 90*time.Millisecond {
+				lastTick = now
+				b.phase = (b.phase + 1) % 8
+				v.repaint(e, false)
+			}
+		})
+	} else if clock, ok := v.host.(animationClock); ok && b.cancel == nil {
 		b.cancel = clock.After(90*time.Millisecond, func() {
 			b.cancel = nil
 			if e.view == v && e.busy == b {

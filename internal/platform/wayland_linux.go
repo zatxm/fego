@@ -228,6 +228,12 @@ func (b *waylandBackend) timeout() int {
 		if at := w.idleDeadline(); !at.IsZero() {
 			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
 		}
+		if at := w.spareDeadline(); !at.IsZero() {
+			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+		}
+		if at := w.graphics.scratchDeadline(); !at.IsZero() {
+			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+		}
 	}
 	return t
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"structs"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"unicode/utf16"
 	"unsafe"
 
@@ -67,6 +69,7 @@ var mac struct {
 	sourceSignal                          func(uintptr)
 	loopWake                              func(uintptr)
 	providerNew                           func(uintptr) uintptr
+	providerWithData                      func(uintptr, unsafe.Pointer, uintptr, uintptr) uintptr
 	providerRelease                       func(uintptr)
 	colorNew                              func() uintptr
 	imageNew                              func(uint64, uint64, uint64, uint64, uint64, uintptr, uint32, uintptr, uintptr, bool, uint32) uintptr
@@ -187,6 +190,7 @@ func initMac() error {
 		purego.RegisterLibFunc(&mac.sourceSignal, cf, "CFRunLoopSourceSignal")
 		purego.RegisterLibFunc(&mac.loopWake, cf, "CFRunLoopWakeUp")
 		purego.RegisterLibFunc(&mac.providerNew, cg, "CGDataProviderCreateWithCFData")
+		purego.RegisterLibFunc(&mac.providerWithData, cg, "CGDataProviderCreateWithData")
 		purego.RegisterLibFunc(&mac.providerRelease, cg, "CGDataProviderRelease")
 		purego.RegisterLibFunc(&mac.colorNew, cg, "CGColorSpaceCreateDeviceRGB")
 		purego.RegisterLibFunc(&mac.imageNew, cg, "CGImageCreate")
@@ -241,6 +245,9 @@ type cocoaWindow struct {
 	backend                 *cocoaBackend
 	window, view, delegate  objc.ID
 	image                   uintptr
+	frameBuf                []byte
+	frameSize               image.Point
+	frameStride             int
 	events                  func(Event)
 	caret                   image.Rectangle
 	marked                  string
@@ -248,7 +255,10 @@ type cocoaWindow struct {
 	input, painting, closed bool
 	access                  map[uint64]objc.ID
 	accessOrder             []uint64
+	accessQueried           atomic.Bool
 }
+
+func (w *cocoaWindow) AccessibilityActive() bool { return w.accessQueried.Load() }
 
 func New(dispatch func()) (Backend, error) {
 	if err := initMac(); err != nil {
@@ -374,6 +384,19 @@ func (w *cocoaWindow) resized() {
 	scale := w.scale()
 	w.events(Event{Kind: Resize, Width: int(math.Round(r.Size.Width * scale)), Height: int(math.Round(r.Size.Height * scale)), Scale: float32(scale)})
 }
+func (w *cocoaWindow) releaseFrame() {
+	if w.image != 0 {
+		mac.imageRelease(w.image)
+		w.image = 0
+	}
+	if w.frameBuf != nil {
+		_ = syscall.Munmap(w.frameBuf)
+		w.frameBuf = nil
+		w.frameSize = image.Point{}
+		w.frameStride = 0
+	}
+}
+
 func (w *cocoaWindow) Present(img *image.RGBA, damage []image.Rectangle) {
 	if w.closed || img.Bounds().Empty() {
 		return
@@ -384,18 +407,36 @@ func (w *cocoaWindow) Present(img *image.RGBA, damage []image.Rectangle) {
 		}
 		damage = nil
 	}
-	data := mac.cfData(0, unsafe.Pointer(unsafe.SliceData(img.Pix)), int64(len(img.Pix)))
-	if data == 0 {
-		return
+	size := img.Rect.Size()
+	if size != w.frameSize || img.Stride != w.frameStride || w.frameBuf == nil {
+		w.releaseFrame()
+		buf, err := syscall.Mmap(-1, 0, size.Y*img.Stride, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+		if err != nil {
+			return
+		}
+		copy(buf, img.Pix[:min(len(buf), len(img.Pix))])
+		w.frameBuf, w.frameSize, w.frameStride = buf, size, img.Stride
+	} else if len(damage) == 0 {
+		copy(w.frameBuf, img.Pix[:min(len(w.frameBuf), len(img.Pix))])
+	} else {
+		for _, d := range damage {
+			d = d.Intersect(img.Rect)
+			if d.Empty() {
+				continue
+			}
+			for y := d.Min.Y; y < d.Max.Y; y++ {
+				off := (y-img.Rect.Min.Y)*img.Stride + (d.Min.X-img.Rect.Min.X)*4
+				rowBytes := d.Dx() * 4
+				copy(w.frameBuf[off:off+rowBytes], img.Pix[img.PixOffset(d.Min.X, y):img.PixOffset(d.Min.X, y)+rowBytes])
+			}
+		}
 	}
-	provider := mac.providerNew(data)
+	provider := mac.providerWithData(0, unsafe.Pointer(unsafe.SliceData(w.frameBuf)), uintptr(len(w.frameBuf)), 0)
 	if provider == 0 {
-		mac.cfRelease(data)
 		return
 	}
-	cgImage := mac.imageNew(uint64(img.Rect.Dx()), uint64(img.Rect.Dy()), 8, 32, uint64(img.Stride), mac.colorSpace, 1|4<<12, provider, 0, false, 0)
+	cgImage := mac.imageNew(uint64(size.X), uint64(size.Y), 8, 32, uint64(w.frameStride), mac.colorSpace, 1|4<<12, provider, 0, false, 0)
 	mac.providerRelease(provider)
-	mac.cfRelease(data)
 	if cgImage == 0 {
 		return
 	}
@@ -466,10 +507,7 @@ func (w *cocoaWindow) Close() {
 	delete(w.backend.delegates, w.delegate)
 	macSend(w.window, "setDelegate:", 0)
 	macSend(w.window, "close")
-	if w.image != 0 {
-		mac.imageRelease(w.image)
-		w.image = 0
-	}
+	w.releaseFrame()
 	// An Objective-C callback can still have these on its stack.
 	macSend(w.view, "autorelease")
 	macSend(w.delegate, "autorelease")

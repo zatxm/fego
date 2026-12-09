@@ -76,7 +76,7 @@ func (v *view) updateAccessibility() {
 		case kInput, kEditor:
 			value = e.text
 			if e.password {
-				value = strings.Repeat("•", utf8.RuneCountInString(value))
+				value = passwordBullets(utf8.RuneCountInString(value))
 			}
 			if label == "" {
 				label = e.placeholder
@@ -90,7 +90,7 @@ func (v *view) updateAccessibility() {
 		if e.kind == kVirtualRow {
 			l := e.parent.virtual
 			index := int(e.rowIndex)
-			_, node.Selected = l.chosen[l.key(index)]
+			node.Selected = l.isChosen(l.key(index))
 			node.Focused = node.Focused || v.focused == l.Element && l.lead == index
 		}
 		nodes = append(nodes, node)

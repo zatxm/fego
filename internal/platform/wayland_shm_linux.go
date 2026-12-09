@@ -18,6 +18,7 @@ var errWaylandSize = errors.New("Wayland window exceeds pixel budget")
 // window costs 4 bytes per pixel, about 15 MiB at 2560×1536. The compositor
 // keeps showing its own copy, and the next frame repaints all content.
 const waylandIdleRelease = 10 * time.Second
+const waylandSpareRelease = 500 * time.Millisecond
 
 // idleDeadline is when an inactive window may release its frame, or zero.
 func (w *waylandWindow) idleDeadline() time.Time {
@@ -30,6 +31,27 @@ func (w *waylandWindow) idleDeadline() time.Time {
 		}
 	}
 	return w.lastCommit.Add(waylandIdleRelease)
+}
+
+func (w *waylandWindow) spareDeadline() time.Time {
+	if w.closed || w.painting != nil || w.front == nil || w.GPUActive() {
+		return time.Time{}
+	}
+	for _, b := range w.buffers {
+		if b != nil && b != w.front && !b.busy {
+			return w.lastCommit.Add(waylandSpareRelease)
+		}
+	}
+	return time.Time{}
+}
+
+func (w *waylandWindow) releaseSpare() {
+	for i, b := range w.buffers {
+		if b != nil && b != w.front && !b.busy {
+			b.close()
+			w.buffers[i] = nil
+		}
+	}
 }
 
 func (w *waylandWindow) releaseIdle() {
@@ -141,6 +163,10 @@ func (w *waylandWindow) PresentationReady() bool {
 }
 
 func (w *waylandWindow) beginBuffer() *waylandBuffer {
+	return w.beginBufferSkip(nil)
+}
+
+func (w *waylandWindow) beginBufferSkip(skip []image.Rectangle) *waylandBuffer {
 	if w.painting != nil {
 		return w.painting
 	}
@@ -178,12 +204,24 @@ func (w *waylandWindow) beginBuffer() *waylandBuffer {
 			})
 		}
 		if w.front != nil {
+			cur := w.staleA[:0]
 			if !buf.valid {
-				copy(buf.img.Pix, w.front.img.Pix)
+				cur = append(cur, buf.img.Rect)
 			} else {
-				for _, r := range buf.stale.rects[:buf.stale.count] {
-					draw.Draw(&buf.img, r, &w.front.img, r.Min, draw.Src)
+				cur = append(cur, buf.stale.rects[:buf.stale.count]...)
+			}
+			next := w.staleB[:0]
+			for _, d := range skip {
+				sd := d.Add(w.offset)
+				next = next[:0]
+				for _, r := range cur {
+					next = subtractRect(next, r, sd)
 				}
+				cur, next = next, cur[:0]
+			}
+			w.staleA, w.staleB = cur[:0], next[:0]
+			for _, r := range cur {
+				draw.Draw(&buf.img, r, &w.front.img, r.Min, draw.Src)
 			}
 		}
 	}
@@ -243,16 +281,31 @@ func (w *waylandWindow) scheduleFrame() {
 }
 
 func (w *waylandWindow) PresentDirect(damage []image.Rectangle, paint func(*image.RGBA, image.Rectangle)) bool {
-	buf := w.beginBuffer()
+	if w.front == nil {
+		// A new or released frame has no pixels to keep.
+		buf := w.beginBuffer()
+		if buf == nil {
+			return false
+		}
+		w.direct = true
+		damage = []image.Rectangle{buf.content.Rect}
+		w.decorDirty, w.released = true, false
+		for _, r := range damage {
+			r = r.Intersect(buf.content.Rect)
+			if r.Empty() {
+				continue
+			}
+			paint(&buf.content, r)
+			w.finishContent(&buf.content, r)
+		}
+		w.commitBuffer()
+		return true
+	}
+	buf := w.beginBufferSkip(damage)
 	if buf == nil {
 		return false
 	}
 	w.direct = true
-	if w.front == nil {
-		// A new or released frame has no pixels to keep.
-		damage = []image.Rectangle{buf.content.Rect}
-		w.decorDirty, w.released = true, false
-	}
 	for _, r := range damage {
 		r = r.Intersect(buf.content.Rect)
 		if r.Empty() {
@@ -335,11 +388,16 @@ func (w *waylandWindow) ScrollPixels(r image.Rectangle, delta image.Point) bool 
 	if dst.Empty() {
 		return false
 	}
-	buf := w.beginBuffer()
+	buf := w.beginBufferSkip([]image.Rectangle{dst})
 	if buf == nil {
 		return false
 	}
-	moveWaylandPixels(&buf.content, dst, delta.Y)
+	if buf == w.front {
+		moveWaylandPixels(&buf.content, dst, delta.Y)
+	} else {
+		src := dst.Sub(delta)
+		draw.Draw(&buf.content, dst, &w.front.content, src.Min, draw.Src)
+	}
 	w.changed.add(dst.Add(w.offset))
 	return true
 }

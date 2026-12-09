@@ -82,6 +82,9 @@ type atspiBridge struct {
 	publishMu sync.Mutex
 	pending   atspiPending
 	dirty     atomic.Bool
+	populated atomic.Bool
+	queried   atomic.Bool
+	synced    chan struct{}
 }
 
 type atspiPending struct {
@@ -125,7 +128,7 @@ func newATSPIWithCoordinates(address, title string, bounds image.Rectangle, wake
 	if err != nil {
 		return nil, err
 	}
-	a := &atspiBridge{conn: c, name: c.name, wake: wake, localCoordinates: local, stop: make(chan struct{})}
+	a := &atspiBridge{conn: c, name: c.name, wake: wake, localCoordinates: local, stop: make(chan struct{}), synced: make(chan struct{}, 1)}
 	a.update(title, bounds, image.Point{}, nil)
 	objects := a.objects()
 	objects["org.freedesktop.DBus.Introspectable"] = atspiIntrospection{a}
@@ -204,6 +207,9 @@ func (a *atspiBridge) refreshSubscriptions() {
 		}
 	}
 	a.listeners.Store(subscriptions)
+	if len(subscriptions.events) > 0 {
+		a.requestSync(false)
+	}
 }
 func atspiEventName(event string) string {
 	event = strings.ToLower(strings.ReplaceAll(event, "-", ""))
@@ -256,6 +262,39 @@ func atspiNull() atspiRef { return atspiRef{"", "/org/a11y/atspi/null"} }
 func atspiError(s string) *dbusError {
 	return &dbusError{"org.freedesktop.DBus.Error.InvalidArgs", s}
 }
+func (a *atspiBridge) active() bool {
+	if a.queried.Load() {
+		return true
+	}
+	s := a.listeners.Load()
+	return s != nil && len(s.events) > 0
+}
+
+func (a *atspiBridge) requestSync(wait bool) {
+	if a.populated.Load() {
+		a.queried.Store(true)
+		return
+	}
+	if a.queried.CompareAndSwap(false, true) {
+		a.mu.Lock()
+		closed := a.closed
+		if !closed && len(a.queue) < 64 {
+			a.queue = append(a.queue, Event{Kind: AccessQuery})
+		}
+		a.mu.Unlock()
+		if !closed && a.wake != nil {
+			a.wake()
+		}
+	}
+	if wait && !a.populated.Load() && a.synced != nil {
+		select {
+		case <-a.synced:
+		case <-a.stop:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func (a *atspiBridge) lookup(msg *dbusMessage) (*atspiTree, AccessNode, *dbusError) {
 	path := msg.path
 	var id uint64
@@ -267,6 +306,7 @@ func (a *atspiBridge) lookup(msg *dbusMessage) (*atspiTree, AccessNode, *dbusErr
 		}
 		id, err = strconv.ParseUint(s, 10, 64)
 	}
+	a.requestSync(true)
 	t := a.current()
 	n, ok := t.node(id)
 	if err != nil || !ok {
@@ -303,6 +343,10 @@ func (a *atspiBridge) drain(emit func(Event)) {
 	a.queue = nil
 	a.mu.Unlock()
 	for _, e := range queue {
+		if e.Kind == AccessQuery {
+			emit(e)
+			continue
+		}
 		if n, ok := a.current().node(e.AccessID); ok && !n.Disabled {
 			emit(e)
 		}
@@ -328,20 +372,27 @@ func (a *atspiBridge) signal(id uint64, name, detail string, arg1, arg2 int32, v
 // set accepts borrowed nodes from the UI thread.
 func (a *atspiBridge) set(title string, bounds image.Rectangle, origin image.Point, nodes []AccessNode) {
 	a.publishMu.Lock()
-	defer a.publishMu.Unlock()
 	if s := a.listeners.Load(); s != nil && len(s.events) > 0 {
 		// Event diffs must follow every change in order.
 		a.dirty.Store(false)
 		a.update(title, bounds, origin, nodes)
-		return
+	} else {
+		p := &a.pending
+		p.title, p.bounds, p.origin = title, bounds, origin
+		if len(nodes) < len(p.nodes) {
+			clear(p.nodes[len(nodes):])
+		}
+		p.nodes = append(p.nodes[:0], nodes...)
+		a.dirty.Store(true)
 	}
-	p := &a.pending
-	p.title, p.bounds, p.origin = title, bounds, origin
-	if len(nodes) < len(p.nodes) {
-		clear(p.nodes[len(nodes):])
+	a.populated.Store(true)
+	if a.synced != nil {
+		select {
+		case a.synced <- struct{}{}:
+		default:
+		}
 	}
-	p.nodes = append(p.nodes[:0], nodes...)
-	a.dirty.Store(true)
+	a.publishMu.Unlock()
 }
 
 // current returns the latest snapshot, publishing pending nodes first.
@@ -359,6 +410,9 @@ func (a *atspiBridge) current() *atspiTree {
 }
 
 func (a *atspiBridge) update(title string, bounds image.Rectangle, origin image.Point, nodes []AccessNode) {
+	if len(nodes) > 0 {
+		a.populated.Store(true)
+	}
 	old := a.tree.Load()
 	stable := old != nil && len(old.nodes) == len(nodes)+2
 	textChanged, boundsChanged, stateChanged, metadataChanged := false, false, false, false
@@ -1171,6 +1225,58 @@ func (o atspiIntrospection) Introspect(m *dbusMessage) (string, *dbusError) {
 	return b.String(), nil
 }
 
+func (w *xWindow) startAccessibility() {
+	w.accessMu.Lock()
+	if w.accessTried {
+		w.accessMu.Unlock()
+		return
+	}
+	w.accessTried = true
+	ready := make(chan struct{})
+	w.accessReady = ready
+	title, width, height := w.title, w.width, w.height
+	w.accessMu.Unlock()
+	go func() {
+		defer close(ready)
+		address := atspiAddress()
+		if address == "" {
+			return
+		}
+		w.accessMu.Lock()
+		closed := w.closed
+		w.accessMu.Unlock()
+		if closed {
+			return
+		}
+		a, err := newATSPI(address, title, image.Rect(0, 0, width, height), w.b.Wake)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fego accessibility:", err)
+			return
+		}
+		w.accessMu.Lock()
+		closed = w.closed
+		if !closed {
+			w.access = a
+			w.accessPtr.Store(a)
+		}
+		w.accessMu.Unlock()
+		if closed {
+			a.close()
+			return
+		}
+		if a.active() {
+			w.b.Wake()
+		}
+	}()
+}
+
+func (w *xWindow) AccessibilityActive() bool {
+	if a := w.accessPtr.Load(); a != nil {
+		return a.active()
+	}
+	return false
+}
+
 func (w *xWindow) SetAccessibility(nodes []AccessNode) {
 	if w.closed {
 		return
@@ -1182,16 +1288,24 @@ func (w *xWindow) SetAccessibility(nodes []AccessNode) {
 			w.access, err = newATSPI(address, w.title, image.Rect(0, 0, w.width, w.height), w.b.Wake)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "fego accessibility:", err)
+			} else {
+				w.accessPtr.Store(w.access)
 			}
 		}
+	} else if w.accessReady != nil {
+		<-w.accessReady
 	}
-	if w.access == nil {
+	a := w.accessPtr.Load()
+	if a == nil {
+		a = w.access
+	}
+	if a == nil {
 		return
 	}
 	if !w.originKnown {
 		w.updateAccessOrigin()
 	}
-	w.access.set(w.title, image.Rect(0, 0, w.width, w.height), w.accessOrigin, nodes)
+	a.set(w.title, image.Rect(0, 0, w.width, w.height), w.accessOrigin, nodes)
 }
 
 func (w *xWindow) updateAccessOrigin() {
@@ -1204,11 +1318,15 @@ func (w *xWindow) updateAccessOrigin() {
 }
 
 func (w *xWindow) refreshAccessibility() {
-	if w.access == nil || w.closed {
+	a := w.accessPtr.Load()
+	if a == nil {
+		a = w.access
+	}
+	if a == nil || w.closed {
 		return
 	}
 	w.updateAccessOrigin()
-	t := w.access.current()
+	t := a.current()
 	nodes := make([]AccessNode, 0, len(t.order)-2)
 	for _, id := range t.order[2:] {
 		n, _ := t.node(id)

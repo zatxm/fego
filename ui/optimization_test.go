@@ -118,9 +118,23 @@ func TestImageFastPathsMatchReference(t *testing.T) {
 			alpha.SetAlpha(x, y, color.Alpha{uint8(x * y)})
 		}
 	}
-	for _, src := range []image.Image{rgba, opaque, nrgba, gray, alpha, rgba.SubImage(image.Rect(5, 9, 29, 26)), opaque.SubImage(image.Rect(5, 9, 29, 26)), image.NewRGBA(image.Rectangle{})} {
+	var ycbcrs []image.Image
+	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio444} {
+		yc := image.NewYCbCr(r, ratio)
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				yc.Y[yc.YOffset(x, y)] = uint8(x*7 + y*11)
+				ci := yc.COffset(x, y)
+				yc.Cb[ci] = uint8(x*3 + 64)
+				yc.Cr[ci] = uint8(y*5 + 96)
+			}
+		}
+		ycbcrs = append(ycbcrs, yc, yc.SubImage(image.Rect(5, 9, 29, 26)))
+	}
+	sources := append([]image.Image{rgba, opaque, nrgba, gray, alpha, rgba.SubImage(image.Rect(5, 9, 29, 26)), opaque.SubImage(image.Rect(5, 9, 29, 26)), image.NewRGBA(image.Rectangle{})}, ycbcrs...)
+	for _, src := range sources {
 		for _, scale := range []float32{.75, 1, 2} {
-			for _, rect := range []Rect{{2.5, 4, 73, 52}, {-11, 0, 21, 12}, {7, 14, 31, 23}} {
+			for _, rect := range []Rect{{2.5, 4, 73, 52}, {-11, 0, 21, 12}, {7, 14, 31, 23}, {2, 3, 15, 11}} {
 				a := image.NewRGBA(image.Rect(-3, 7, 120, 96))
 				for i := range a.Pix {
 					a.Pix[i] = byte(i * 13)
@@ -672,5 +686,186 @@ func TestPackedBlendRoundsLikeScalar(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestChartAndPieHoverDamageMatchesFullRepaint(t *testing.T) {
+	series := []Series{{Name: "A", Values: []float64{2, 8, -3, 6, 4, 9}}, {Name: "B", Values: []float64{5, 1, 7, 2, 8, 3}}}
+	for _, makeChart := range []func(...Series) *Chart{LineChart, BarChart, AreaChart} {
+		for _, scale := range []float32{.75, 1, 1.25, 2} {
+			c := makeChart(series...)
+			h := newScrollScreen(View(Column(c.Element.Fill()).Padding(8)), scale, true)
+			move := func(x, y float32) {
+				h.uploaded = 0
+				h.Send(fego.Event{Kind: fego.PointerMove, X: x * scale, Y: y * scale})
+				h.Step()
+			}
+			hoverX1 := c.rect.X + c.plot.X + c.plot.W*.2
+			hoverY := c.rect.Y + c.plot.Y + c.plot.H*.5
+			hoverX2 := c.rect.X + c.plot.X + c.plot.W*.8
+			fullArea := c.rect.pixels(scale).Dx() * c.rect.pixels(scale).Dy()
+			move(hoverX1, hoverY)
+			if h.uploaded == 0 || h.uploaded >= fullArea {
+				t.Fatalf("chart hover repainted %d pixels out of %d at scale %v", h.uploaded, fullArea, scale)
+			}
+			checkScrollPixels(t, h)
+			h.Click(hoverX1, hoverY)
+			checkScrollPixels(t, h)
+			move(hoverX2, hoverY)
+			if h.uploaded == 0 || h.uploaded >= fullArea {
+				t.Fatalf("chart hover move repainted %d pixels out of %d at scale %v", h.uploaded, fullArea, scale)
+			}
+			checkScrollPixels(t, h)
+			move(0, 0)
+			checkScrollPixels(t, h)
+			h.Close()
+		}
+	}
+	for _, scale := range []float32{1, 1.25, 2} {
+		pie := PieChart([]Slice{{Label: "East", Value: 30}, {Label: "West", Value: 50}, {Label: "North", Value: 20}}, nil)
+		h := newScrollScreen(View(Column(pie.Fill()).Padding(8)), scale, true)
+		move := func(x, y float32) {
+			h.Send(fego.Event{Kind: fego.PointerMove, X: x * scale, Y: y * scale})
+			h.Step()
+		}
+		cx, cy := pie.rect.X+pie.rect.W/2, pie.rect.Y+pie.rect.H/2
+		move(cx+24, cy-10)
+		checkScrollPixels(t, h)
+		h.Click(cx+24, cy-10)
+		checkScrollPixels(t, h)
+		move(cx-24, cy-10)
+		checkScrollPixels(t, h)
+		move(0, 0)
+		checkScrollPixels(t, h)
+		h.Close()
+	}
+}
+
+func TestDialogOpaqueFadeMatchesFullRepaint(t *testing.T) {
+	for _, scale := range []float32{1, 1.25, 2} {
+		h := newScrollScreen(View(Column(Text("Background")).Fill()), scale, true)
+		h.Document.ShowDialog(Dialog("Title", Column(Text("Dialog body")), Button("OK", nil)))
+		h.Step()
+		checkScrollPixels(t, h)
+		h.Document.live.fadeDialogShade(96)
+		h.Step()
+		checkScrollPixels(t, h)
+		h.Close()
+	}
+}
+
+type lazyAccessHost struct {
+	*scrollScreen
+	active bool
+}
+
+func (h *lazyAccessHost) AccessibilityActive() bool { return h.active }
+
+func TestAccessibilitySkippedUntilActive(t *testing.T) {
+	btn := Button("Run", nil)
+	doc := View(Column(btn))
+	h := &lazyAccessHost{scrollScreen: &scrollScreen{Tester: &Tester{Document: doc, Width: 320, Height: 160, Scale: 1}}}
+	doc.Mount(h)
+	doc.live.frame(false)
+	if h.nodes != nil || !h.Document.live.accessDirty {
+		t.Fatalf("accessibility updated while inactive: nodes=%d dirty=%v", len(h.nodes), h.Document.live.accessDirty)
+	}
+	btn.SetText("Updated")
+	h.Step()
+	if h.nodes != nil {
+		t.Fatal("accessibility rebuilt after update while inactive")
+	}
+	h.active = true
+	h.Send(fego.Event{Kind: fego.AccessQuery})
+	if len(h.nodes) == 0 || h.Document.live.accessDirty {
+		t.Fatalf("AccessQuery did not populate snapshot: nodes=%d dirty=%v", len(h.nodes), h.Document.live.accessDirty)
+	}
+	h.Close()
+}
+
+func TestEditKeyNavigationDoesNotAllocate(t *testing.T) {
+	text := strings.Repeat("alpha beta 中文 gamma\n", 40)
+	for _, field := range []*Element{TextInput(strings.TrimSuffix(strings.Repeat("alpha beta 中文 ", 8), " ")), TextArea(text)} {
+		tt := NewTester(Column(field), 400, 220)
+		v := tt.Document.live
+		v.focus(field)
+		v.frame(false)
+		events := []fego.Event{
+			{Kind: fego.KeyDown, Key: "End"},
+			{Kind: fego.KeyDown, Key: "Home"},
+			{Kind: fego.KeyDown, Key: "ArrowRight"},
+			{Kind: fego.KeyDown, Key: "ArrowLeft"},
+			{Kind: fego.KeyDown, Key: "ArrowRight", Control: true},
+			{Kind: fego.KeyDown, Key: "ArrowLeft", Control: true},
+		}
+		if n := testing.AllocsPerRun(20, func() {
+			for _, ev := range events {
+				v.editKey(field, ev)
+			}
+		}); n != 0 {
+			t.Fatalf("editKey navigation allocated %v times", n)
+		}
+		tt.Close()
+	}
+}
+
+func TestElementAppendAndValidation(t *testing.T) {
+	col := Column()
+	for i := range 2000 {
+		col.Append(Text(fmt.Sprint(i)))
+	}
+	if len(col.children) != 2000 || col.children[1999].parent != col || col.children[0].text != "0" {
+		t.Fatalf("unexpected children state: len=%d", len(col.children))
+	}
+	mustPanic := func(fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic")
+			}
+		}()
+		fn()
+	}
+	mustPanic(func() { col.Append(col.children[0]) })
+	mustPanic(func() { col.Append(col) })
+	c := Text("dup")
+	mustPanic(func() { Column().Append(c, c) })
+}
+
+func TestTextSelectionPartialDamageMatchesFullRepaint(t *testing.T) {
+	lines := strings.Repeat("Selectable paragraph with multiple lines 中文.\n", 8)
+	for _, scale := range []float32{1, 1.25, 2} {
+		lbl := Text(lines).SelectableText()
+		h := newScrollScreen(View(Column(lbl).Padding(8)), scale, true)
+		fullArea := lbl.rect.pixels(scale).Dx() * lbl.rect.pixels(scale).Dy()
+		h.Send(fego.Event{Kind: fego.PointerMove, X: (lbl.rect.X + 10) * scale, Y: (lbl.rect.Y + 8) * scale})
+		h.Send(fego.Event{Kind: fego.PointerDown, Button: 1, X: (lbl.rect.X + 10) * scale, Y: (lbl.rect.Y + 8) * scale})
+		h.uploaded = 0
+		h.Send(fego.Event{Kind: fego.PointerMove, X: (lbl.rect.X + 80) * scale, Y: (lbl.rect.Y + 42) * scale})
+		if h.uploaded == 0 || h.uploaded >= fullArea {
+			t.Fatalf("selection drag repainted %d pixels out of %d at scale %v", h.uploaded, fullArea, scale)
+		}
+		checkScrollPixels(t, h)
+		h.Send(fego.Event{Kind: fego.PointerUp, Button: 1, X: (lbl.rect.X + 80) * scale, Y: (lbl.rect.Y + 42) * scale})
+		checkScrollPixels(t, h)
+		h.Close()
+	}
+}
+
+func TestMultilineTextAreaSingleRowDamageMatchesFullRepaint(t *testing.T) {
+	text := "Line one\nLine two\nLine three\nLine four"
+	for _, scale := range []float32{1, 1.25, 2} {
+		ta := TextArea(text).Width(260).Height(140)
+		h := newScrollScreen(View(Column(ta).Padding(8)), scale, true)
+		h.Click(ta.rect.X+20, ta.rect.Y+18)
+		h.Step()
+		fullArea := ta.rect.pixels(scale).Dx() * ta.rect.pixels(scale).Dy()
+		h.uploaded = 0
+		h.Type("abc")
+		if h.uploaded == 0 || h.uploaded >= fullArea {
+			t.Fatalf("single-line TextArea edit repainted %d pixels out of %d at scale %v", h.uploaded, fullArea, scale)
+		}
+		checkScrollPixels(t, h)
+		h.Close()
 	}
 }

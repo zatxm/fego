@@ -103,6 +103,10 @@ func (w *waylandWindow) SetGPUEnabled(enabled bool) bool {
 	}
 	w.graphics.requested, w.gpuFailed = enabled, false
 	if enabled {
+		if !w.configured {
+			go func() { _ = loadWaylandEGL() }()
+			return false
+		}
 		return w.AwaitGPU()
 	}
 	was := w.GPUActive()
@@ -168,6 +172,7 @@ func (w *waylandWindow) PresentGPURegions(_ image.Point, paint func(func(*image.
 				upload(&w.gpuDecor)
 			}
 			w.decorDirty = false
+			w.gpuDecor = image.RGBA{}
 		}
 		paint(func(img *image.RGBA) {
 			w.gpuUpload = *img

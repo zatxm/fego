@@ -215,7 +215,7 @@ func (v *view) paintPopup(p *Painter) {
 		return
 	}
 	if !clip.In(r.pixels(v.scale).Inset(8)) {
-		p.Shadow(r, 8)
+		p.panelShadow(r, 8, t.Surface.A == 255)
 	}
 	p.frame(r, 8, t.Border, t.Surface)
 	p.clip = clip.Intersect(r.pixels(v.scale))

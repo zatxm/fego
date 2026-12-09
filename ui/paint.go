@@ -5,7 +5,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"strings"
 	"unicode/utf8"
 
 	fonttext "github.com/zatxm/fego/v26/internal/text"
@@ -49,28 +48,41 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 			uint8((uint32(c.G)*a+uint32(base.G)*inv+127)/255),
 			uint8((uint32(c.B)*a+uint32(base.B)*inv+127)/255))
 	}
+	pix := p.dst.Pix
+	stride := p.dst.Stride
+	off := p.dst.PixOffset(r.Min.X, r.Min.Y)
+	w := r.Dx() * 4
 	if c.A == 255 {
 		if c == p.solidColor && r.In(p.solid) {
 			return
 		}
 		p.solid, p.solidColor = r, c
-		row := p.dst.Pix[p.dst.PixOffset(r.Min.X, r.Min.Y):p.dst.PixOffset(r.Max.X, r.Min.Y)]
+		if w == 4 {
+			ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+				off += stride
+			}
+			return
+		}
+		row := pix[off : off+w : off+w]
 		row[0], row[1], row[2], row[3] = c.R, c.G, c.B, 255
 		for n := 4; n < len(row); n *= 2 {
 			copy(row[n:], row[:n])
 		}
 		for y := r.Min.Y + 1; y < r.Max.Y; y++ {
-			copy(p.dst.Pix[p.dst.PixOffset(r.Min.X, y):], row)
+			off += stride
+			copy(pix[off:off+w], row)
 		}
 		return
 	}
 	p.solid = image.Rectangle{}
 	// Same per-pixel blend as pixel. A fixed color makes each channel a function
 	// of its destination byte, so larger fills look results up instead.
-	a := uint32(c.A)
-	inv := 255 - a
-	cr, cg, cb := uint32(c.R)*a+127, uint32(c.G)*a+127, uint32(c.B)*a+127
 	if r.Dx()*r.Dy() >= 512 {
+		a := uint32(c.A)
+		inv := 255 - a
+		cr, cg, cb := uint32(c.R)*a+127, uint32(c.G)*a+127, uint32(c.B)*a+127
 		var lut [4][256]uint8
 		for v := range uint32(256) {
 			lut[0][v] = uint8((cr + v*inv) / 255)
@@ -79,23 +91,41 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 			lut[3][v] = uint8(a + (v*inv+127)/255)
 		}
 		for y := r.Min.Y; y < r.Max.Y; y++ {
-			row := p.dst.Pix[p.dst.PixOffset(r.Min.X, y):p.dst.PixOffset(r.Max.X, y)]
+			row := pix[off : off+w : off+w]
 			for i := 0; i+3 < len(row); i += 4 {
 				d := row[i : i+4 : i+4]
 				d[0], d[1], d[2], d[3] = lut[0][d[0]], lut[1][d[1]], lut[2][d[2]], lut[3][d[3]]
 			}
+			off += stride
+		}
+		return
+	}
+	const lanes = 0x00ff00ff00ff00ff
+	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
+	alpha := uint64(c.A)
+	inv64 := 255 - alpha
+	inkAlpha := spreadRGBA(ink)*alpha + 0x0080008000800080
+	if w == 4 {
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			d := pix[off : off+4 : off+4]
+			base := spreadRGBA(binary.LittleEndian.Uint32(d))
+			v := inkAlpha + base*inv64
+			v = ((v + ((v >> 8) & lanes)) >> 8) & lanes
+			binary.LittleEndian.PutUint32(d, uint32(v)|uint32(v>>24))
+			off += stride
 		}
 		return
 	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
-		row := p.dst.Pix[p.dst.PixOffset(r.Min.X, y):p.dst.PixOffset(r.Max.X, y)]
+		row := pix[off : off+w : off+w]
 		for i := 0; i+3 < len(row); i += 4 {
 			d := row[i : i+4 : i+4]
-			d[0] = uint8((cr + uint32(d[0])*inv) / 255)
-			d[1] = uint8((cg + uint32(d[1])*inv) / 255)
-			d[2] = uint8((cb + uint32(d[2])*inv) / 255)
-			d[3] = uint8(a + (uint32(d[3])*inv+127)/255)
+			base := spreadRGBA(binary.LittleEndian.Uint32(d))
+			v := inkAlpha + base*inv64
+			v = ((v + ((v >> 8) & lanes)) >> 8) & lanes
+			binary.LittleEndian.PutUint32(d, uint32(v)|uint32(v>>24))
 		}
+		off += stride
 	}
 }
 
@@ -103,6 +133,35 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 // paint bands repeat every primitive of a full-width canvas.
 func (p *Painter) outsideRows(lo, hi float32) bool {
 	return hi < float32(p.clip.Min.Y)-1 || lo > float32(p.clip.Max.Y)+1
+}
+
+func (p *Painter) outsideCols(lo, hi float32) bool {
+	return hi < float32(p.clip.Min.X)-1 || lo > float32(p.clip.Max.X)+1
+}
+
+const maxAlignedCornerRad = 32
+
+var (
+	alignedCornerCov   [maxAlignedCornerRad + 1][]float32
+	alignedCornerInset [maxAlignedCornerRad + 1][]float32
+)
+
+func init() {
+	for rad := 1; rad <= maxAlignedCornerRad; rad++ {
+		cov := make([]float32, rad*rad)
+		in := make([]float32, rad)
+		r := float32(rad)
+		for row := range rad {
+			dy := r - (float32(row) + .5)
+			in[row] = r - float32(math.Sqrt(float64(max(0, r*r-dy*dy))))
+			for col := range rad {
+				dx := r - (float32(col) + .5)
+				cov[row*rad+col] = min(float32(1), max(float32(0), r+.5-float32(math.Sqrt(float64(dx*dx+dy*dy)))))
+			}
+		}
+		alignedCornerCov[rad] = cov
+		alignedCornerInset[rad] = in
+	}
 }
 
 func (p *Painter) pixel(x, y int, c Color) {
@@ -139,11 +198,73 @@ func (p *Painter) Rect(r Rect, c Color) {
 	r.Y += p.originY
 	p.fillPixels(r.pixels(p.scale), c)
 }
+func (p *Painter) roundRectAligned(b image.Rectangle, x0, y0, x1, y1 float32, radInt int, c Color) {
+	ix0, ix1, iy0, iy1 := int(x0), int(x1), int(y0), int(y1)
+	covTable := alignedCornerCov[radInt]
+	insetTable := alignedCornerInset[radInt]
+	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
+	lanes := spreadRGBA(ink)
+	ca := float32(c.A)
+	paintRow := func(y, rowIdx int) {
+		inset := insetTable[rowIdx]
+		rowCov := covTable[rowIdx*radInt : (rowIdx+1)*radInt]
+		lo := max(b.Min.X, int(math.Ceil(float64(x0+inset))))
+		hi := min(b.Max.X, int(math.Floor(float64(x1-inset))))
+		if lo < hi {
+			p.fillPixels(image.Rect(lo, y, hi, y+1), c)
+		}
+		if leftEnd := min(lo, b.Max.X); b.Min.X < leftEnd {
+			p.solid = image.Rectangle{}
+			row := p.dst.Pix[p.dst.PixOffset(b.Min.X, y):p.dst.PixOffset(leftEnd, y)]
+			for x := b.Min.X; x < leftEnd; x++ {
+				if colIdx := x - ix0; colIdx >= 0 && colIdx < radInt {
+					if cov := rowCov[colIdx]; cov > 0 {
+						a := uint8(ca * cov)
+						if a == 255 {
+							binary.LittleEndian.PutUint32(row[(x-b.Min.X)*4:], ink)
+						} else if a != 0 {
+							blendPacked(row[(x-b.Min.X)*4:], lanes, uint64(a))
+						}
+					}
+				}
+			}
+		}
+		if rightStart := max(hi, b.Min.X); rightStart < b.Max.X {
+			p.solid = image.Rectangle{}
+			row := p.dst.Pix[p.dst.PixOffset(rightStart, y):p.dst.PixOffset(b.Max.X, y)]
+			for x := rightStart; x < b.Max.X; x++ {
+				if colIdx := ix1 - 1 - x; colIdx >= 0 && colIdx < radInt {
+					if cov := rowCov[colIdx]; cov > 0 {
+						a := uint8(ca * cov)
+						if a == 255 {
+							binary.LittleEndian.PutUint32(row[(x-rightStart)*4:], ink)
+						} else if a != 0 {
+							blendPacked(row[(x-rightStart)*4:], lanes, uint64(a))
+						}
+					}
+				}
+			}
+		}
+	}
+	topStart, topEnd := max(b.Min.Y, iy0), min(b.Max.Y, iy0+radInt)
+	for y := topStart; y < topEnd; y++ {
+		paintRow(y, y-iy0)
+	}
+	midStart, midEnd := max(b.Min.Y, iy0+radInt), min(b.Max.Y, iy1-radInt)
+	if midStart < midEnd {
+		p.fillPixels(image.Rect(b.Min.X, midStart, b.Max.X, midEnd), c)
+	}
+	botStart, botEnd := max(b.Min.Y, iy1-radInt), min(b.Max.Y, iy1)
+	for y := botStart; y < botEnd; y++ {
+		paintRow(y, iy1-1-y)
+	}
+}
+
 func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 	r.X += p.originX
 	r.Y += p.originY
 	x0, y0, x1, y1 := r.X*p.scale, r.Y*p.scale, (r.X+r.W)*p.scale, (r.Y+r.H)*p.scale
-	if p.outsideRows(min(y0, y1), max(y0, y1)) {
+	if p.outsideRows(min(y0, y1), max(y0, y1)) || p.outsideCols(min(x0, x1), max(x0, x1)) {
 		return
 	}
 	rad := min(radius*p.scale, (x1-x0)/2, (y1-y0)/2)
@@ -156,17 +277,23 @@ func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 		return
 	}
 	aligned := x0 == float32(math.Trunc(float64(x0))) && x1 == float32(math.Trunc(float64(x1))) && y0 == float32(math.Trunc(float64(y0))) && y1 == float32(math.Trunc(float64(y1)))
+	radInt := int(rad)
+	if aligned && rad == float32(radInt) && radInt >= 1 && radInt <= maxAlignedCornerRad {
+		p.roundRectAligned(b, x0, y0, x1, y1, radInt, c)
+		return
+	}
+	leftC, rightC := x0+rad, x1-rad
+	rad2 := rad * rad
+	radHalf := rad + .5
+	outer2 := radHalf * radHalf
+	inner := max(float32(0), rad-.5)
+	inner2 := inner * inner
+	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
+	lanes := spreadRGBA(ink)
+	ca := float32(c.A)
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		py := float32(y) + .5
 		dy := max(rad-(py-y0), rad-(y1-py), 0)
-		if aligned && dy == 0 {
-			end := min(b.Max.Y, int(math.Floor(float64(y1-rad))))
-			if end > y {
-				p.fillPixels(image.Rect(b.Min.X, y, b.Max.X, end), c)
-				y = end - 1
-				continue
-			}
-		}
 		// At fractional scales the straight sides still have identical coverage
 		// for every complete interior row. Paint each side as one vertical strip.
 		end := y + 1
@@ -175,26 +302,67 @@ func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 		}
 		inset := float32(0)
 		if dy > 0 {
-			inset = rad - float32(math.Sqrt(float64(max(0, rad*rad-dy*dy))))
+			inset = rad - float32(math.Sqrt(float64(max(0, rad2-dy*dy))))
 		}
 		lo, hi := max(b.Min.X, int(math.Ceil(float64(x0+inset)))), min(b.Max.X, int(math.Floor(float64(x1-inset))))
 		if lo < hi {
 			rowColor := c
-			rowColor.A = uint8(float32(c.A) * min(float32(1), max(float32(0), min(py-y0+.5, y1-py+.5))))
+			rowColor.A = uint8(ca * min(float32(1), max(float32(0), min(py-y0+.5, y1-py+.5))))
 			p.fillPixels(image.Rect(lo, y, hi, end), rowColor)
 		}
 		spans := [2][2]int{{b.Min.X, min(lo, b.Max.X)}, {max(hi, b.Min.X), b.Max.X}}
 		for _, span := range spans {
-			for x := span[0]; x < span[1]; x++ {
-				px := float32(x) + .5
-				dx := max(x0+rad-px, px-(x1-rad), 0)
-				cov := min(float32(1), max(float32(0), rad+.5-float32(math.Sqrt(float64(dx*dx+dy*dy)))))
-				if cov > 0 {
-					cc := c
-					cc.A = uint8(float32(c.A) * cov)
-					if end == y+1 {
-						p.pixel(x, y, cc)
-					} else {
+			if span[0] >= span[1] {
+				continue
+			}
+			if end == y+1 {
+				p.solid = image.Rectangle{}
+				row := p.dst.Pix[p.dst.PixOffset(span[0], y):p.dst.PixOffset(span[1], y)]
+				if dy == 0 {
+					for x := span[0]; x < span[1]; x++ {
+						px := float32(x) + .5
+						dx := max(leftC-px, px-rightC, 0)
+						cov := min(float32(1), max(float32(0), radHalf-dx))
+						if cov > 0 {
+							a := uint8(ca * cov)
+							if a == 255 {
+								binary.LittleEndian.PutUint32(row[(x-span[0])*4:], ink)
+							} else if a != 0 {
+								blendPacked(row[(x-span[0])*4:], lanes, uint64(a))
+							}
+						}
+					}
+				} else {
+					dy2 := dy * dy
+					for x := span[0]; x < span[1]; x++ {
+						px := float32(x) + .5
+						dx := max(leftC-px, px-rightC, 0)
+						d2 := dx*dx + dy2
+						if d2 >= outer2 {
+							continue
+						}
+						cov := float32(1)
+						if rad < .5 || d2 > inner2 {
+							cov = min(float32(1), max(float32(0), radHalf-float32(math.Sqrt(float64(d2)))))
+						}
+						if cov > 0 {
+							a := uint8(ca * cov)
+							if a == 255 {
+								binary.LittleEndian.PutUint32(row[(x-span[0])*4:], ink)
+							} else if a != 0 {
+								blendPacked(row[(x-span[0])*4:], lanes, uint64(a))
+							}
+						}
+					}
+				}
+			} else {
+				for x := span[0]; x < span[1]; x++ {
+					px := float32(x) + .5
+					dx := max(leftC-px, px-rightC, 0)
+					cov := min(float32(1), max(float32(0), radHalf-dx))
+					if cov > 0 {
+						cc := c
+						cc.A = uint8(ca * cov)
 						p.fillPixels(image.Rect(x, y, x+1, end), cc)
 					}
 				}
@@ -217,7 +385,7 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 		return
 	}
 	padding := min(width, rad)
-	if p.outsideRows(min(y1, y2)-padding, max(y1, y2)+padding) {
+	if p.outsideRows(min(y1, y2)-padding, max(y1, y2)+padding) || p.outsideCols(min(x1, x2)-padding, max(x1, x2)+padding) {
 		return
 	}
 	r := image.Rect(int(math.Floor(float64(min(x1, x2)-padding))), int(math.Floor(float64(min(y1, y2)-padding))),
@@ -225,67 +393,123 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 	if r.Empty() {
 		return
 	}
-	dx, dy := x2-x1, y2-y1
-	if math.Abs(float64(dx)) <= 8 || math.Abs(float64(dy)) <= 8 {
-		p.linePixels(r, x1, y1, dx, dy, width, c)
-		return
-	}
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		// A covered pixel must lie within this row's expanded segment span.
-		py := float32(y) + .5
-		a := x1 + (max(min(y1, y2), py-rad)-y1)*(dx/dy)
-		b := x1 + (min(max(y1, y2), py+rad)-y1)*(dx/dy)
-		left := max(r.Min.X, int(math.Floor(float64(min(a, b)-rad-1))))
-		right := min(r.Max.X, int(math.Ceil(float64(max(a, b)+rad+1))))
-		if left < right {
-			p.linePixels(image.Rect(left, y, right, y+1), x1, y1, dx, dy, width, c)
-		}
-	}
-}
-func (p *Painter) linePixels(r image.Rectangle, x1, y1, dx, dy, width float32, c Color) {
-	// Explicit rounding keeps ARM64 FMA and scalar edge coverage identical.
-	length := float32(dx*dx) + float32(dy*dy)
-	radius := width/2 + .5
-	inner := max(0, radius-1)
-	inner2, outer2 := float32(inner*inner), float32(radius*radius)
 	p.solid = image.Rectangle{}
+	dx, dy := x2-x1, y2-y1
+	length := float32(dx*dx) + float32(dy*dy)
+	inner := max(0, rad-1)
+	inner2, outer2 := float32(inner*inner), float32(rad*rad)
 	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
 	lanes := spreadRGBA(ink)
+	ca := float32(c.A)
+	pix := p.dst.Pix
+	stride := p.dst.Stride
+	rectMinX := p.dst.Rect.Min.X
+	rowBase := p.dst.PixOffset(rectMinX, r.Min.Y)
+
+	if length == 0 {
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			py := float32(y) + .5
+			b := py - y1
+			b2 := float32(b * b)
+			off := rowBase + (r.Min.X-rectMinX)*4
+			for x := r.Min.X; x < r.Max.X; x++ {
+				a := (float32(x) + .5) - x1
+				distance := float32(a*a) + b2
+				if distance < outer2 {
+					if distance < inner2 && c.A == 255 {
+						binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+					} else {
+						alpha := c.A
+						if distance >= inner2 {
+							coverage := rad - float32(math.Sqrt(float64(distance)))
+							if coverage <= 0 {
+								off += 4
+								continue
+							}
+							if coverage < 1 {
+								alpha = uint8(ca * coverage)
+							}
+						}
+						if alpha == 255 {
+							binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+						} else if alpha != 0 {
+							blendPacked(pix[off:off+4:off+4], lanes, uint64(alpha))
+						}
+					}
+				}
+				off += 4
+			}
+			rowBase += stride
+		}
+		return
+	}
+
+	// Explicit rounding keeps ARM64 FMA and scalar edge coverage identical.
+	sloped := math.Abs(float64(dx)) > 2 && math.Abs(float64(dy)) > 2
+	var invSlope, minY, maxY, halfSpan float32
+	if sloped {
+		invSlope = dx / dy
+		minY, maxY = min(y1, y2), max(y1, y2)
+		halfSpan = rad*float32(math.Sqrt(float64(length)))/float32(math.Abs(float64(dy))) + .05
+	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		py := float32(y) + .5
-		yProjection := float32((py - y1) * dy)
-		row := p.dst.Pix[p.dst.PixOffset(r.Min.X, y):p.dst.PixOffset(r.Max.X, y)]
-		for i := 0; i+3 < len(row); i += 4 {
-			px := float32(r.Min.X+i/4) + .5
-			projection := float32((px-x1)*dx) + yProjection
-			t := float32(0)
-			if length > 0 && projection > 0 {
-				t = 1
-				if projection < length {
-					t = projection / length
-				}
-			}
-			a, b := px-(x1+float32(t*dx)), py-(y1+float32(t*dy))
-			distance := float32(a*a) + float32(b*b)
-			if !(distance < outer2) {
-				continue
-			}
-			alpha := c.A
-			if distance >= inner2 {
-				coverage := radius - float32(math.Sqrt(float64(distance)))
-				if !(coverage > 0) {
-					continue
-				}
-				if coverage < 1 {
-					alpha = uint8(float32(c.A) * coverage)
-				}
-			}
-			if alpha == 255 {
-				binary.LittleEndian.PutUint32(row[i:], ink)
-			} else if alpha != 0 {
-				blendPacked(row[i:], lanes, uint64(alpha))
+		left, right := r.Min.X, r.Max.X
+		if sloped {
+			xCenter := x1 + (py-y1)*invSlope
+			left = max(left, int(math.Floor(float64(xCenter-halfSpan-.5))))
+			right = min(right, int(math.Ceil(float64(xCenter+halfSpan-.5))))
+			if py-rad < minY || py+rad > maxY {
+				a := x1 + (max(minY, py-rad)-y1)*invSlope
+				b := x1 + (min(maxY, py+rad)-y1)*invSlope
+				left = max(left, int(math.Floor(float64(min(a, b)-rad-.5))))
+				right = min(right, int(math.Ceil(float64(max(a, b)+rad+.5))))
 			}
 		}
+		if left < right {
+			yProjection := float32((py - y1) * dy)
+			off := rowBase + (left-rectMinX)*4
+			for x := left; x < right; x++ {
+				px := float32(x) + .5
+				projection := float32((px-x1)*dx) + yProjection
+				t := float32(0)
+				if projection > 0 {
+					t = 1
+					if projection < length {
+						t = projection / length
+					}
+				}
+				a, b := px-(x1+float32(t*dx)), py-(y1+float32(t*dy))
+				distance := float32(a*a) + float32(b*b)
+				if !(distance < outer2) {
+					off += 4
+					continue
+				}
+				if distance < inner2 && c.A == 255 {
+					binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+					off += 4
+					continue
+				}
+				alpha := c.A
+				if distance >= inner2 {
+					coverage := rad - float32(math.Sqrt(float64(distance)))
+					if !(coverage > 0) {
+						off += 4
+						continue
+					}
+					if coverage < 1 {
+						alpha = uint8(ca * coverage)
+					}
+				}
+				if alpha == 255 {
+					binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+				} else if alpha != 0 {
+					blendPacked(pix[off:off+4:off+4], lanes, uint64(alpha))
+				}
+				off += 4
+			}
+		}
+		rowBase += stride
 	}
 }
 
@@ -327,65 +551,209 @@ func (p *Painter) Image(img image.Image, r Rect) {
 		return
 	}
 	src := img.Bounds()
-	if rgba, ok := img.(*image.RGBA); ok && !src.Empty() && dst.Dx() >= src.Dx() && dst.Dy() >= src.Dy() && rgba.Opaque() {
-		// Opaque upscaling can reuse painted rows without blending another background.
-		// Sampling depends on dst only, so any clip, including a paint band, matches.
+	if src.Empty() {
+		return
+	}
+	sw, sh := src.Dx(), src.Dy()
+	dw, dh := max(dst.Dx(), 1), max(dst.Dy(), 1)
+	startX := (clip.Min.X - dst.Min.X) * sw
+	initSX, initRem := src.Min.X+startX/dw, startX%dw
+	stepX, modX := sw/dw, sw%dw
+	switch img := img.(type) {
+	case *image.RGBA:
+		opaque := img.Opaque()
 		previousY := src.Min.Y - 1
 		var previous []byte
 		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := src.Min.Y + (y-dst.Min.Y)*src.Dy()/dst.Dy()
+			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
 			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
-			if sy == previousY {
+			if opaque && sy == previousY {
 				copy(row, previous)
-			} else {
-				source := rgba.Pix[(sy-src.Min.Y)*rgba.Stride:]
-				// Advance the nearest-neighbor sample with an integer remainder.
-				// Bands and clipped draws start at the same sample as a full repaint.
-				sw, dw := src.Dx(), dst.Dx()
-				start := (clip.Min.X - dst.Min.X) * sw
-				sx, rem := start/dw, start%dw
+				continue
+			}
+			source := img.Pix[(sy-src.Min.Y)*img.Stride:]
+			sx, rem := initSX, initRem
+			if opaque {
 				if sw == dw {
-					copy(row, source[4*sx:])
+					copy(row, source[4*(sx-src.Min.X):])
 				} else {
+					srcOff := 4 * (sx - src.Min.X)
 					for i := 0; i+3 < len(row); i += 4 {
-						copy(row[i:i+4], source[4*sx:4*sx+4])
-						rem += sw
+						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[srcOff:srcOff+4]))
+						srcOff += 4 * stepX
+						rem += modX
 						if rem >= dw {
 							rem -= dw
-							sx++
+							srcOff += 4
 						}
 					}
 				}
 				previousY = sy
+				previous = row
+			} else {
+				srcOff := 4 * (sx - src.Min.X)
+				for i := 0; i+3 < len(row); i += 4 {
+					s := source[srcOff : srcOff+4 : srcOff+4]
+					a := s[3]
+					if a == 255 {
+						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(s))
+					} else if a != 0 {
+						cr := uint32(uint8(uint32(s[0]) * 0xffff / uint32(a) >> 8))
+						cg := uint32(uint8(uint32(s[1]) * 0xffff / uint32(a) >> 8))
+						cb := uint32(uint8(uint32(s[2]) * 0xffff / uint32(a) >> 8))
+						ink := cr | cg<<8 | cb<<16 | 0xff000000
+						blendPacked(row[i:i+4], spreadRGBA(ink), uint64(a))
+					}
+					srcOff += 4 * stepX
+					rem += modX
+					if rem >= dw {
+						rem -= dw
+						srcOff += 4
+					}
+				}
 			}
+		}
+		return
+	case *image.NRGBA:
+		opaque := img.Opaque()
+		previousY := src.Min.Y - 1
+		var previous []byte
+		for y := clip.Min.Y; y < clip.Max.Y; y++ {
+			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
+			if opaque && sy == previousY {
+				copy(row, previous)
+				continue
+			}
+			source := img.Pix[(sy-src.Min.Y)*img.Stride:]
+			sx, rem := initSX, initRem
+			srcOff := 4 * (sx - src.Min.X)
+			if opaque {
+				if sw == dw {
+					copy(row, source[srcOff:])
+				} else {
+					for i := 0; i+3 < len(row); i += 4 {
+						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[srcOff:srcOff+4]))
+						srcOff += 4 * stepX
+						rem += modX
+						if rem >= dw {
+							rem -= dw
+							srcOff += 4
+						}
+					}
+				}
+				previousY = sy
+				previous = row
+			} else {
+				for i := 0; i+3 < len(row); i += 4 {
+					s := source[srcOff : srcOff+4 : srcOff+4]
+					a := s[3]
+					if a == 255 {
+						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(s))
+					} else if a != 0 {
+						ink := uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | 0xff000000
+						blendPacked(row[i:i+4], spreadRGBA(ink), uint64(a))
+					}
+					srcOff += 4 * stepX
+					rem += modX
+					if rem >= dw {
+						rem -= dw
+						srcOff += 4
+					}
+				}
+			}
+		}
+		return
+	case *image.YCbCr:
+		previousY := src.Min.Y - 1
+		var previous []byte
+		for y := clip.Min.Y; y < clip.Max.Y; y++ {
+			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
+			if sy == previousY {
+				copy(row, previous)
+				continue
+			}
+			yRow := (sy - img.Rect.Min.Y) * img.YStride
+			var cRow int
+			switch img.SubsampleRatio {
+			case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440:
+				cRow = (sy/2 - img.Rect.Min.Y/2) * img.CStride
+			default:
+				cRow = (sy - img.Rect.Min.Y) * img.CStride
+			}
+			sx, rem := initSX, initRem
+			for i := 0; i+3 < len(row); i += 4 {
+				yi := yRow + (sx - img.Rect.Min.X)
+				var ci int
+				switch img.SubsampleRatio {
+				case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+					ci = cRow + (sx/2 - img.Rect.Min.X/2)
+				case image.YCbCrSubsampleRatio411:
+					ci = cRow + (sx/4 - img.Rect.Min.X/4)
+				case image.YCbCrSubsampleRatio410:
+					ci = ((sy/2 - img.Rect.Min.Y/2) * img.CStride) + (sx/4 - img.Rect.Min.X/4)
+				default:
+					ci = cRow + (sx - img.Rect.Min.X)
+				}
+				r, g, b := color.YCbCrToRGB(img.Y[yi], img.Cb[ci], img.Cr[ci])
+				row[i], row[i+1], row[i+2], row[i+3] = r, g, b, 255
+				sx += stepX
+				rem += modX
+				if rem >= dw {
+					rem -= dw
+					sx++
+				}
+			}
+			previousY = sy
+			previous = row
+		}
+		return
+	case *image.Gray:
+		previousY := src.Min.Y - 1
+		var previous []byte
+		for y := clip.Min.Y; y < clip.Max.Y; y++ {
+			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
+			if sy == previousY {
+				copy(row, previous)
+				continue
+			}
+			source := img.Pix[(sy-src.Min.Y)*img.Stride:]
+			sx, rem := initSX, initRem
+			srcOff := sx - src.Min.X
+			for i := 0; i+3 < len(row); i += 4 {
+				v := source[srcOff]
+				row[i], row[i+1], row[i+2], row[i+3] = v, v, v, 255
+				srcOff += stepX
+				rem += modX
+				if rem >= dw {
+					rem -= dw
+					srcOff++
+				}
+			}
+			previousY = sy
 			previous = row
 		}
 		return
 	}
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
-		sy := src.Min.Y + (y-dst.Min.Y)*src.Dy()/max(dst.Dy(), 1)
-		for x := clip.Min.X; x < clip.Max.X; x++ {
-			sx := src.Min.X + (x-dst.Min.X)*src.Dx()/max(dst.Dx(), 1)
-			var c color.NRGBA
-			switch img := img.(type) {
-			case *image.NRGBA:
-				c = img.NRGBAAt(sx, sy)
-			case *image.RGBA:
-				v := img.RGBAAt(sx, sy)
-				c = color.NRGBA(v)
-				if v.A != 0 && v.A != 255 {
-					c.R = uint8(uint32(v.R) * 0xffff / uint32(v.A) >> 8)
-					c.G = uint8(uint32(v.G) * 0xffff / uint32(v.A) >> 8)
-					c.B = uint8(uint32(v.B) * 0xffff / uint32(v.A) >> 8)
-				}
-			default:
-				c = color.NRGBAModel.Convert(img.At(sx, sy)).(color.NRGBA)
-			}
+		sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+		row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
+		sx, rem := initSX, initRem
+		for i := 0; i+3 < len(row); i += 4 {
+			c := color.NRGBAModel.Convert(img.At(sx, sy)).(color.NRGBA)
 			if c.A == 255 {
-				i := p.dst.PixOffset(x, y)
-				copy(p.dst.Pix[i:i+4], []byte{c.R, c.G, c.B, 255})
+				row[i], row[i+1], row[i+2], row[i+3] = c.R, c.G, c.B, 255
 			} else if c.A != 0 {
-				p.pixel(x, y, Color{R: c.R, G: c.G, B: c.B, A: c.A})
+				ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
+				blendPacked(row[i:i+4], spreadRGBA(ink), uint64(c.A))
+			}
+			sx += stepX
+			rem += modX
+			if rem >= dw {
+				rem -= dw
+				sx++
 			}
 		}
 	}
@@ -395,6 +763,32 @@ func (p *Painter) Shadow(r Rect, radius float32) {
 		d := float32(i)
 		p.RoundRect(Rect{r.X - d, r.Y - d + 2, r.W + d*2, r.H + d*2}, radius+d, RGBA(0, 0, 0, 3))
 	}
+}
+
+func (p *Painter) panelShadow(r Rect, radius float32, opaqueCenter bool) {
+	if !opaqueCenter {
+		p.Shadow(r, radius)
+		return
+	}
+	// When an opaque panel paints right over the center, skip shadow layers inside its safe interior.
+	hole := Rect{r.X + p.originX + radius, r.Y + p.originY + radius, r.W - 2*radius, r.H - 2*radius}.pixels(p.scale).Inset(1).Intersect(p.clip)
+	if hole.Empty() {
+		p.Shadow(r, radius)
+		return
+	}
+	saved := p.clip
+	for _, band := range [...]image.Rectangle{
+		image.Rect(saved.Min.X, saved.Min.Y, saved.Max.X, hole.Min.Y),
+		image.Rect(saved.Min.X, hole.Max.Y, saved.Max.X, saved.Max.Y),
+		image.Rect(saved.Min.X, hole.Min.Y, hole.Min.X, hole.Max.Y),
+		image.Rect(hole.Max.X, hole.Min.Y, saved.Max.X, hole.Max.Y),
+	} {
+		if !band.Empty() {
+			p.clip = band
+			p.Shadow(r, radius)
+		}
+	}
+	p.clip = saved
 }
 
 func mix(a, b Color, t float32) Color {
@@ -416,7 +810,6 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	v.paintFocus(p, e, r, title)
 	p.clip = p.clip.Intersect(e.clip.pixels(v.scale))
 	fieldClip := p.clip
-	defer func() { p.clip = oldClip }()
 	disabled = disabled || e.disabled
 	t := &v.theme
 	primary := t.Accent
@@ -480,6 +873,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		p.clip = clipped
 	}
 	if p.clip.Empty() {
+		p.clip = oldClip
 		return
 	}
 	// A transparent border color removes the border instead of filling the
@@ -540,7 +934,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		if e.kind == kVirtualRow {
 			l := e.parent.virtual
 			index := int(e.rowIndex)
-			_, selected := l.chosen[l.key(index)]
+			selected := l.isChosen(l.key(index))
 			if selected || v.hover == e || l.header(index) {
 				p.Rect(r, t.Raised)
 			}
@@ -658,16 +1052,27 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		} else {
 			v.paintSelection(p, e, inner, font)
 			lineH := v.inputLineHeight(font)
-			i := 0
-			for line := range strings.SplitSeq(text, "\n") {
-				y := inner.Y + float32(i)*lineH - e.scroll
-				if y > inner.Y+inner.H {
-					break
+			if e.multiline && text == e.text {
+				s := e.sourceIndex()
+				clipTop := max(inner.Y, float32(p.clip.Min.Y)/p.scale)
+				clipBottom := min(inner.Y+inner.H, float32(p.clip.Max.Y)/p.scale)
+				first := max(0, int((clipTop-inner.Y+e.scroll)/lineH)-1)
+				if first < s.count {
+					pos := s.head(text, first).pos
+					for row := first; row < s.count; row++ {
+						y := inner.Y + float32(row)*lineH - e.scroll
+						if y > clipBottom {
+							break
+						}
+						end := lineEnd(text, pos)
+						if y+lineH >= inner.Y {
+							p.Label(inputDisplayLine(text[pos:end], password), inner.X-e.scrollX, y, font, ink, false)
+						}
+						pos = end + 1
+					}
 				}
-				if y+lineH >= inner.Y {
-					p.Label(inputDisplayLine(line, password), inner.X-e.scrollX, y, font, ink, false)
-				}
-				i++
+			} else {
+				p.Label(inputDisplayLine(text, password), inner.X-e.scrollX, inner.Y-e.scroll, font, ink, false)
 			}
 		}
 		if v.focused == e && !e.readOnly {
@@ -801,6 +1206,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		}
 		p.Label(caption.floatingLabel, title.X, title.Y, min(float32(12), v.font(caption)), ink, false)
 	}
+	p.clip = oldClip
 }
 
 const switchTrackWidth = 32
@@ -1041,13 +1447,28 @@ func (v *view) paintSelection(p *Painter, e *Element, inner Rect, font float32) 
 		return
 	}
 	start, end := min(e.cursor, e.anchor), max(e.cursor, e.anchor)
-	lineStart, row := 0, 0
 	lineH := v.inputLineHeight(font)
-	for line := range strings.SplitSeq(e.text, "\n") {
+	if !e.multiline {
+		before := inputDisplayLine(e.text[:runeByteOffset(e.text, start)], e.password)
+		through := inputDisplayLine(e.text[:runeByteOffset(e.text, end)], e.password)
+		x, endX := v.inputAdvance(before, font), v.inputAdvance(through, font)
+		p.Rect(Rect{inner.X + x - e.scrollX, inner.Y - e.scroll, endX - x, lineH}, mix(v.theme.Surface, v.theme.Accent, .2))
+		return
+	}
+	s := e.sourceIndex()
+	first := max(0, int((float32(p.clip.Min.Y)/p.scale-inner.Y+e.scroll)/lineH)-1)
+	if first >= s.count {
+		return
+	}
+	head := s.head(e.text, first)
+	pos, lineStart := head.pos, head.rune
+	for row := first; row < s.count; row++ {
 		y := inner.Y + float32(row)*lineH - e.scroll
 		if y*p.scale > float32(p.clip.Max.Y) || lineStart >= end {
 			break
 		}
+		lineEndPos := lineEnd(e.text, pos)
+		line := e.text[pos:lineEndPos]
 		count := utf8.RuneCountInString(line)
 		a, b := max(start, lineStart), min(end, lineStart+count)
 		if a < b && (y+lineH)*p.scale >= float32(p.clip.Min.Y) {
@@ -1057,6 +1478,6 @@ func (v *view) paintSelection(p *Painter, e *Element, inner Rect, font float32) 
 			p.Rect(Rect{inner.X + x - e.scrollX, y, endX - x, lineH}, mix(v.theme.Surface, v.theme.Accent, .2))
 		}
 		lineStart += count + 1
-		row++
+		pos = lineEndPos + 1
 	}
 }

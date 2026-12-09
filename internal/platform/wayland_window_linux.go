@@ -9,6 +9,8 @@ import (
 	"image/color"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	fonttext "github.com/zatxm/fego/v26/internal/text"
@@ -33,7 +35,10 @@ type waylandWindow struct {
 	gpuShader                                                           string
 	gpuDecor                                                            image.RGBA
 	gpuUpload                                                           image.RGBA
+	accessMu                                                            sync.Mutex
 	access                                                              *atspiBridge
+	accessPtr                                                           atomic.Pointer[atspiBridge]
+	accessReady                                                         chan struct{}
 	accessTried                                                         bool
 	decorDirty                                                          bool
 	decorHover, decorPressed                                            int
@@ -44,6 +49,7 @@ type waylandWindow struct {
 	buffers                                                             [2]*waylandBuffer
 	front, painting                                                     *waylandBuffer
 	changed                                                             wlDamage
+	staleA, staleB                                                      []image.Rectangle
 	direct                                                              bool      // the host repaints any region through PresentDirect
 	released                                                            bool      // the idle frame was given back
 	lastCommit                                                          time.Time // of the last CPU frame
@@ -59,6 +65,7 @@ func (b *waylandBackend) Open(o Options, emit func(Event)) (Window, error) {
 		return nil, err
 	}
 	b.windows[w] = struct{}{}
+	w.startAccessibility()
 	return w, nil
 }
 
@@ -188,12 +195,16 @@ func (w *waylandWindow) service() {
 			w.commitBuffer()
 		}
 	}
-	if w.access != nil {
-		w.access.drain(w.emit)
+	if a := w.accessPtr.Load(); a != nil {
+		a.drain(w.emit)
 	}
-	if at := w.idleDeadline(); !at.IsZero() && !time.Now().Before(at) {
+	now := time.Now()
+	if at := w.idleDeadline(); !at.IsZero() && !now.Before(at) {
 		w.releaseIdle()
+	} else if at := w.spareDeadline(); !at.IsZero() && !now.Before(at) {
+		w.releaseSpare()
 	}
+	w.graphics.trimScratch(now)
 	if w.released && w.decorDirty && w.canPresent() {
 		// Decorations changed while the frame was released: repaint it all.
 		w.released = false
@@ -319,11 +330,15 @@ func (w *waylandWindow) Close() {
 	if w.closed {
 		return
 	}
+	w.accessMu.Lock()
 	w.closed = true
+	access := w.access
+	w.access = nil
+	w.accessPtr.Store(nil)
+	w.accessMu.Unlock()
 	delete(w.b.windows, w)
-	if w.access != nil {
-		w.access.close()
-		w.access = nil
+	if access != nil {
+		access.close()
 	}
 	w.destroySurface()
 	if w.decorFont != nil {
@@ -359,6 +374,58 @@ func (w *waylandWindow) destroySurface() {
 	clear(w.entered)
 }
 
+func (w *waylandWindow) startAccessibility() {
+	w.accessMu.Lock()
+	if w.accessTried {
+		w.accessMu.Unlock()
+		return
+	}
+	w.accessTried = true
+	ready := make(chan struct{})
+	w.accessReady = ready
+	title, bounds := w.title, w.contentPixels()
+	w.accessMu.Unlock()
+	go func() {
+		defer close(ready)
+		address := atspiAddress()
+		if address == "" {
+			return
+		}
+		w.accessMu.Lock()
+		closed := w.closed
+		w.accessMu.Unlock()
+		if closed {
+			return
+		}
+		a, err := newATSPIWithCoordinates(address, title, bounds, w.b.Wake, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fego accessibility:", err)
+			return
+		}
+		w.accessMu.Lock()
+		closed = w.closed
+		if !closed {
+			w.access = a
+			w.accessPtr.Store(a)
+		}
+		w.accessMu.Unlock()
+		if closed {
+			a.close()
+			return
+		}
+		if a.active() {
+			w.b.Wake()
+		}
+	}()
+}
+
+func (w *waylandWindow) AccessibilityActive() bool {
+	if a := w.accessPtr.Load(); a != nil {
+		return a.active()
+	}
+	return false
+}
+
 func (w *waylandWindow) SetAccessibility(nodes []AccessNode) {
 	if w.closed || !w.configured {
 		return
@@ -371,10 +438,16 @@ func (w *waylandWindow) SetAccessibility(nodes []AccessNode) {
 			w.access, err = newATSPIWithCoordinates(address, w.title, bounds, w.b.Wake, true)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "fego accessibility:", err)
+			} else {
+				w.accessPtr.Store(w.access)
 			}
 		}
+	} else if w.accessReady != nil {
+		<-w.accessReady
 	}
-	if w.access != nil {
+	if a := w.accessPtr.Load(); a != nil {
+		a.set(w.title, bounds, image.Point{}, nodes)
+	} else if w.access != nil {
 		w.access.set(w.title, bounds, image.Point{}, nodes)
 	}
 }

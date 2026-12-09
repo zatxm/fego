@@ -515,3 +515,63 @@ func TestAdjacentLabelsShareBaselineAndLineStep(t *testing.T) {
 		}
 	}
 }
+
+func TestFitWidthMatchesMeasure(t *testing.T) {
+	s := testSystem(t)
+	cases := []string{
+		"AVToWa Hello World",
+		"中文与English混排测试字符宽度",
+		"cafe\u0301 and resume\u0301",
+		"a\tb\tc\td",
+		strings.Repeat("word ", 60),
+	}
+	for _, sample := range cases {
+		for _, bold := range []bool{false, true} {
+			for _, width := range []float32{0, 12, 35.5, 90, 200, 1000} {
+				got := s.FitWidth(sample, 14, bold, width)
+				want := 0
+				for pos := range sample {
+					if pos == 0 {
+						continue
+					}
+					if sample[pos-1] == '\n' {
+						break
+					}
+					if w, _ := s.Measure(sample[:pos], 14, bold); w <= width {
+						want = pos
+					} else {
+						break
+					}
+				}
+				if w, _ := s.Measure(sample, 14, bold); w <= width && !strings.Contains(sample, "\n") {
+					want = len(sample)
+				}
+				if got != want {
+					t.Fatalf("FitWidth(%q, width=%g, bold=%v) = %d, want %d", sample, width, bold, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestSharedFontRefCount(t *testing.T) {
+	s1 := New()
+	s2 := New()
+	s1.Measure("Hello 世界", 14, false)
+	s2.Measure("Hello 世界", 14, false)
+	if len(s1.sources) > 0 && len(s2.sources) > 0 {
+		if s1.sources[0].font != s2.sources[0].font {
+			t.Fatal("shared font cache did not share parsed sfnt.Font")
+		}
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, h := s2.Measure("Hello 世界", 14, false)
+	if w <= 0 || h <= 0 {
+		t.Fatal("closing first system broke second system sharing font")
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -36,6 +36,7 @@ const (
 	TextPreedit   = platform.TextPreedit
 	TextEdit      = platform.TextEdit
 	TextSelection = platform.TextSelection
+	AccessQuery   = platform.AccessQuery
 )
 
 // Host methods are called on the UI thread. Sizes and events use device pixels.
@@ -276,6 +277,11 @@ func Run(o WindowOptions) error {
 	return a.Run()
 }
 
+type frameCallback struct {
+	fn        func(time.Time)
+	cancelled bool
+}
+
 type Window struct {
 	minimum                image.Point
 	app                    *Application
@@ -289,6 +295,10 @@ type Window struct {
 	onClose                func(*CloseEvent)
 	done                   chan struct{}
 	textInputDisabled      bool
+	frames                 []*frameCallback
+	frameTimer             *time.Timer
+	framePending, hasVSync bool
+	frameSeq               uint64
 }
 
 func (w *Window) event(e Event) {
@@ -310,7 +320,19 @@ func (w *Window) event(e Event) {
 		return
 	}
 	if e.Kind == platform.PresentReady {
+		w.hasVSync = true
+		if len(w.frames) > 0 {
+			w.dispatchFrames(time.Now())
+		}
 		w.Invalidate()
+		return
+	}
+	if e.Kind == platform.AccessQuery {
+		if h, ok := w.view.(interface{ RefreshAccessibility() }); ok {
+			h.RefreshAccessibility()
+		} else if w.view != nil {
+			w.view.Event(e)
+		}
 		return
 	}
 	if w.view != nil {
@@ -555,6 +577,79 @@ func (w *Window) After(d time.Duration, fn func()) (cancel func()) {
 	return func() { cancelled = true; timer.Stop() }
 }
 
+// OnFrame schedules fn on every display frame until the returned cancel function
+// runs or the window closes. Must be called and cancelled on the UI thread.
+func (w *Window) OnFrame(fn func(time.Time)) func() {
+	if w.closed || fn == nil {
+		return func() {}
+	}
+	cb := &frameCallback{fn: fn}
+	w.frames = append(w.frames, cb)
+	w.scheduleFrameTick()
+	return func() {
+		cb.cancelled = true
+	}
+}
+
+func (w *Window) scheduleFrameTick() {
+	if w.closed || w.framePending {
+		return
+	}
+	hasActive := false
+	for _, cb := range w.frames {
+		if !cb.cancelled {
+			hasActive = true
+			break
+		}
+	}
+	if !hasActive {
+		clear(w.frames)
+		w.frames = w.frames[:0]
+		return
+	}
+	delay := 16 * time.Millisecond
+	if w.hasVSync {
+		delay = 32 * time.Millisecond
+	}
+	w.frameSeq++
+	seq := w.frameSeq
+	w.framePending = true
+	w.frameTimer = time.AfterFunc(delay, func() {
+		w.app.Post(func() {
+			if w.closed || !w.framePending || w.frameSeq != seq {
+				return
+			}
+			w.framePending = false
+			w.dispatchFrames(time.Now())
+		})
+	})
+}
+
+func (w *Window) dispatchFrames(now time.Time) {
+	w.frameSeq++
+	w.framePending = false
+	if w.frameTimer != nil {
+		w.frameTimer.Stop()
+		w.frameTimer = nil
+	}
+	n := len(w.frames)
+	for i := 0; i < n; i++ {
+		cb := w.frames[i]
+		if !cb.cancelled {
+			cb.fn(now)
+		}
+	}
+	kept := w.frames[:0]
+	for _, cb := range w.frames {
+		if !cb.cancelled {
+			kept = append(kept, cb)
+		}
+	}
+	clear(w.frames[len(kept):])
+	w.frames = kept
+	w.scheduleFrameTick()
+}
+
 func (w *Window) OnReady(fn func()) {
 	w.app.Post(func() {
 		if w.closed {
@@ -609,6 +704,13 @@ func (w *Window) SetTextInputState(text string, start, end int, password, numeri
 	}); ok {
 		host.SetTextInputState(text, start, end, password, numeric)
 	}
+}
+
+func (w *Window) AccessibilityActive() bool {
+	if m, ok := w.native.(platform.AccessibilityMonitor); ok {
+		return m.AccessibilityActive()
+	}
+	return true
 }
 
 func (w *Window) SetAccessibility(nodes []AccessNode) {
@@ -677,6 +779,13 @@ func (w *Window) destroy() {
 		return
 	}
 	w.closed = true
+	w.frameSeq++
+	w.framePending = false
+	if w.frameTimer != nil {
+		w.frameTimer.Stop()
+		w.frameTimer = nil
+	}
+	w.frames = nil
 	if w.done != nil {
 		close(w.done)
 	}

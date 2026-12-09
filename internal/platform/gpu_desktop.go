@@ -8,6 +8,7 @@ import (
 	"image"
 	"runtime"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -82,6 +83,7 @@ type glPresenter struct {
 	framebuffers [2]uint32
 	scratch      uint32
 	scratchSize  image.Point
+	scratchUsed  time.Time
 	blitArgs     [10]uintptr
 	copyFailed   bool
 	readBuffer   uint32
@@ -208,15 +210,41 @@ func (p *glPresenter) setUnpackLength(length int32) {
 	}
 }
 
+func (p *glPresenter) releaseScratch() {
+	if p.scratchSize != (image.Point{}) {
+		g := &p.gl
+		g.bindTexture(0x0de1, p.scratch)
+		g.textureImage(0x0de1, 0, 0x8058, 0, 0, 0, 0x1908, 0x1401, nil)
+		g.bindTexture(0x0de1, p.texture)
+		p.scratchSize = image.Point{}
+	}
+	p.scratchUsed = time.Time{}
+}
+
+const gpuScratchIdle = time.Second
+
+func (s *gpuState) scratchDeadline() time.Time {
+	p := s.renderer
+	if p == nil || p.scratchSize == (image.Point{}) || p.scratchUsed.IsZero() {
+		return time.Time{}
+	}
+	return p.scratchUsed.Add(gpuScratchIdle)
+}
+
+func (s *gpuState) trimScratch(now time.Time) {
+	if at := s.scratchDeadline(); !at.IsZero() && !now.Before(at) {
+		if p := s.renderer; p != nil && p.ctx.MakeCurrent() {
+			p.releaseScratch()
+		}
+	}
+}
+
 func (p *glPresenter) resize(size image.Point, pixels unsafe.Pointer) {
 	g := &p.gl
 	// Trim a scroll texture that is more than twice the new window area.
 	// Small resizes continue to reuse it.
 	if int64(p.scratchSize.X)*int64(p.scratchSize.Y) > 2*int64(size.X)*int64(size.Y) {
-		g.bindTexture(0x0de1, p.scratch)
-		g.textureImage(0x0de1, 0, 0x8058, 0, 0, 0, 0x1908, 0x1401, nil)
-		g.bindTexture(0x0de1, p.texture)
-		p.scratchSize = image.Point{}
+		p.releaseScratch()
 	}
 	g.viewport(0, 0, int32(size.X), int32(size.Y))
 	g.textureImage(0x0de1, 0, 0x8058, int32(size.X), int32(size.Y), 0, 0x1908, 0x1401, pixels)
@@ -426,5 +454,6 @@ func (s *gpuState) scroll(r image.Rectangle, delta image.Point) bool {
 		return false
 	}
 	p.damage = append(p.damage, dst)
+	p.scratchUsed = time.Now()
 	return true
 }

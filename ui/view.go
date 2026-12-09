@@ -172,6 +172,17 @@ type view struct {
 	scrollState             pixelScroll
 	scrollCheck             *Element
 	scrollCopyOK            bool
+	painter                 Painter
+	fling                   flingState
+	layoutGen               uint32
+	inLayout                bool
+}
+
+func (v *view) beginMeasurePass() {
+	v.layoutGen++
+	if v.layoutGen == 0 {
+		v.layoutGen = 1
+	}
 }
 
 func (v *view) ResetPresenter() {
@@ -183,6 +194,7 @@ func (v *view) ResetPresenter() {
 }
 
 func (v *view) Close() {
+	v.stopFling()
 	v.closePopover()
 	v.clearToasts()
 	v.dismissTip()
@@ -276,12 +288,15 @@ func (v *view) frame(force bool) {
 		v.needsLayout = true
 	}
 	if v.needsLayout {
+		v.inLayout = true
+		v.beginMeasurePass()
 		v.accessDirty = true
 		v.scrolling = nil
 		r := Rect{W: float32(w) / scale, H: float32(h) / scale}
 		v.reflowed = false
 		v.layout(v.root, r, r)
 		if v.reflowed {
+			v.beginMeasurePass()
 			v.layout(v.root, r, r)
 		}
 		if v.dialog != nil {
@@ -310,11 +325,15 @@ func (v *view) frame(force bool) {
 		if v.textSelect != nil {
 			v.layoutTextSelection()
 		}
+		v.inLayout = false
 		v.dirty = append(v.dirty[:0], v.size)
 		v.needsLayout = false
 		v.cursorDirty = true
 	} else if v.popover.layout {
+		v.inLayout = true
+		v.beginMeasurePass()
 		v.layoutPopover()
+		v.inLayout = false
 		v.cursorDirty = true
 	}
 	if v.cursorDirty {
@@ -397,10 +416,19 @@ func (v *view) frame(force bool) {
 }
 
 func (v *view) flushAccessibility() {
-	if v.accessDirty {
-		v.accessDirty = false
-		v.updateAccessibility()
+	if !v.accessDirty {
+		return
 	}
+	if mon, ok := v.host.(interface{ AccessibilityActive() bool }); ok && !mon.AccessibilityActive() {
+		return
+	}
+	v.accessDirty = false
+	v.updateAccessibility()
+}
+
+func (v *view) RefreshAccessibility() {
+	v.accessDirty = false
+	v.updateAccessibility()
 }
 
 func (v *view) paintBands(upload func(*image.RGBA)) {
@@ -455,6 +483,16 @@ func (v *view) damageCopiedOverlays(scroll *pixelScroll, dst image.Rectangle) {
 			v.dirty = append(v.dirty, area)
 		}
 	}
+	if !scroll.oldCaret.Empty() {
+		if r := scroll.oldCaret.Add(image.Pt(0, scroll.dy)).Intersect(dst); !r.Empty() {
+			v.dirty = append(v.dirty, r)
+		}
+	}
+	if !scroll.newCaret.Empty() {
+		if r := scroll.newCaret.Intersect(dst); !r.Empty() {
+			v.dirty = append(v.dirty, r)
+		}
+	}
 }
 
 func (v *view) scrollPixels(scroll *pixelScroll) bool {
@@ -491,12 +529,45 @@ func (v *view) releaseBand() {
 	v.bandOversized = false
 }
 
+func (v *view) dialogOpaqueInterior() image.Rectangle {
+	d := v.dialog
+	if d == nil || d.hidden || v.needsLayout {
+		return image.Rectangle{}
+	}
+	s := &d.style
+	var opaque bool
+	if s.bgSet {
+		opaque = s.bg.A == 255
+	} else {
+		switch s.tone {
+		case dialogSurface, sheetSurface, drawerSurface:
+			opaque = v.theme.Background.A == 255
+		case commandSurface:
+			opaque = v.theme.Surface.A == 255
+		default:
+			opaque = s.card && v.theme.Surface.A == 255
+		}
+	}
+	if !opaque {
+		return image.Rectangle{}
+	}
+	inset := int(math.Ceil(float64((s.radius + 1) * v.scale)))
+	inner := d.rect.pixels(v.scale).Inset(max(1, inset)).Intersect(v.size)
+	if inner.Empty() {
+		return image.Rectangle{}
+	}
+	return inner
+}
+
 func (v *view) paintRegion(dst *image.RGBA, d image.Rectangle) {
 	scale := v.scale
-	p := &Painter{dst: dst, clip: d, scale: scale, text: v.text, mono: &v.mono, theme: v.theme}
-	p.fillPixels(d, v.theme.Background)
-	v.paint(p, v.root, false)
-	p.fillPixels(d, RGBA(0, 0, 0, v.dialogShade))
+	p := &v.painter
+	*p = Painter{dst: dst, clip: d, scale: scale, text: v.text, mono: &v.mono, theme: v.theme}
+	if !d.In(v.dialogOpaqueInterior()) {
+		p.fillPixels(d, v.theme.Background)
+		v.paint(p, v.root, false)
+		p.fillPixels(d, RGBA(0, 0, 0, v.dialogShade))
+	}
 	if v.dialog != nil {
 		v.paint(p, v.dialog, false)
 	}
@@ -508,6 +579,7 @@ func (v *view) paintRegion(dst *image.RGBA, d image.Rectangle) {
 	}
 	v.paintToasts(p)
 	v.paintTip(p)
+	*p = Painter{}
 }
 
 // Stats helps tests distinguish event-driven repainting from an idle frame loop.
@@ -610,7 +682,15 @@ func (v *view) fadeDialogShade(target uint8) {
 	apply := func(shade uint8) {
 		v.dialogShade = shade
 		v.scrolling = nil
-		v.damage(v.size)
+		if inner := v.dialogOpaqueInterior(); !inner.Empty() {
+			s := v.size
+			v.damage(image.Rect(s.Min.X, s.Min.Y, s.Max.X, inner.Min.Y))
+			v.damage(image.Rect(s.Min.X, inner.Max.Y, s.Max.X, s.Max.Y))
+			v.damage(image.Rect(s.Min.X, inner.Min.Y, inner.Min.X, inner.Max.Y))
+			v.damage(image.Rect(inner.Max.X, inner.Min.Y, s.Max.X, inner.Max.Y))
+		} else {
+			v.damage(v.size)
+		}
 		v.host.Invalidate()
 	}
 	clock, animated := v.host.(animationClock)
@@ -657,6 +737,8 @@ func (v *view) Event(e fego.Event) {
 		}
 	case fego.AccessAction:
 		v.accessAction(e)
+	case fego.AccessQuery:
+		v.RefreshAccessibility()
 	default:
 		v.input(e)
 	}

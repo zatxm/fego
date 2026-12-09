@@ -23,6 +23,7 @@ const (
 	TextSelection
 	TextPreedit  // transient IME composition; Start is a byte offset within Text
 	PresentReady // a frame-paced window can accept another paint
+	AccessQuery  // assistive technology is active and requests an accessibility snapshot
 )
 
 // A Paint event may carry the lost area in X, Y, Width and Height (device
@@ -40,6 +41,7 @@ type Event struct {
 	Start, End                 int // rune range for TextEdit and TextSelection
 	AccessID                   uint64
 	Action                     string
+	ScrollPhase                uint8 // 0=discrete/wheel, 1=touch/trackpad drag, 2=touch/trackpad end
 }
 
 type Options struct {
@@ -87,6 +89,12 @@ type AccessNode struct {
 type Accessible interface {
 	// The slice is borrowed for this call; implementations retain their own snapshot.
 	SetAccessibility([]AccessNode)
+}
+
+// AccessibilityMonitor is optionally implemented by native windows whose
+// accessibility tree can stay idle until an assistive client connects or queries.
+type AccessibilityMonitor interface {
+	AccessibilityActive() bool
 }
 
 // PixelScroller copies retained window pixels before damaged strips are presented.

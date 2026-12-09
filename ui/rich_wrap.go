@@ -67,43 +67,8 @@ func (v *view) reflowRich(e *Element, width float32) {
 	layout.width, layout.font, layout.bold, layout.height = width, size, e.style.bold, height
 }
 
-// Search UTF-8 boundaries starting with a short prefix. Long URLs need only
-// the bytes near this line measured, even when the remaining text is large.
 func (v *view) fittingPrefix(text string, width, size float32, bold bool) int {
-	boundary := func(n int) int {
-		for n < len(text) && !utf8.RuneStart(text[n]) {
-			n++
-		}
-		return n
-	}
-	lo, hi := 0, boundary(min(32, len(text)))
-	for {
-		w, _ := v.text.Measure(text[:hi], size, bold)
-		if w > width {
-			break
-		}
-		if hi == len(text) {
-			return hi
-		}
-		lo, hi = hi, boundary(min(hi*2, len(text)))
-	}
-	for lo+1 < hi {
-		mid := boundary(lo + (hi-lo)/2)
-		if mid == hi {
-			_, n := utf8.DecodeLastRuneInString(text[:hi])
-			mid = hi - n
-			if mid <= lo {
-				break
-			}
-		}
-		w, _ := v.text.Measure(text[:mid], size, bold)
-		if w <= width {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	return lo
+	return v.text.FitWidth(text, size, bold, width)
 }
 
 func (w *richWrap) firstAt(y float32) int {

@@ -56,7 +56,10 @@ func (w *windowsWindow) SetGPUEnabled(enabled bool) bool {
 func (w *windowsWindow) PresentGPURegions(size image.Point, paint func(func(*image.RGBA))) bool {
 	return w.graphics.presentRegions(size, paint)
 }
-func (w *windowsWindow) GPUActive() bool                       { return w.graphics.renderer != nil }
+func (w *windowsWindow) GPUActive() bool { return w.graphics.renderer != nil }
+func (w *windowsWindow) ScrollPixels(r image.Rectangle, delta image.Point) bool {
+	return !w.closed && w.GPUActive() && w.graphics.scroll(r, delta)
+}
 func (w *windowsWindow) SetFragmentShader(source string) error { return w.graphics.shader(source) }
 
 func (w *windowsWindow) newGPUContext() (glContext, error) {

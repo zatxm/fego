@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zatxm/fego/v26"
 )
@@ -923,6 +924,101 @@ func TestFloatingSelectDamagesShortValues(t *testing.T) {
 		}
 		checkScrollPixels(t, h)
 	}
+}
+
+func TestFocusedEditorReusesScrollPixels(t *testing.T) {
+	lines := strings.Repeat("var item = 42 // comment 中文\n", 120)
+	for _, scale := range []float32{1, 2} {
+		editor := CodeEditor(lines).Fill()
+		h := newScrollScreen(View(Column(editor).Padding(8)), scale, true)
+		h.Click(editor.rect.X+30, editor.rect.Y+20)
+		h.Step()
+		if h.Document.live.focused != editor {
+			t.Fatal("editor did not gain focus")
+		}
+		h.copies = 0
+		for _, dy := range []float32{16, 24, -12, 32} {
+			h.Send(fego.Event{Kind: fego.Scroll, X: (editor.rect.X + 20) * scale, Y: (editor.rect.Y + 20) * scale, DY: dy * scale})
+			checkScrollPixels(t, h)
+		}
+		if h.copies == 0 {
+			t.Fatalf("focused editor did not reuse scroll pixels at scale %v", scale)
+		}
+		h.Close()
+	}
+}
+
+func TestVirtualListScrollCopiesMatchFullLayout(t *testing.T) {
+	for _, scale := range []float32{1, 2} {
+		for _, leftBar := range []bool{false, true} {
+			list := VirtualList(VirtualListOptions{Count: 200, EstimatedHeight: 32, ScrollbarLeft: leftBar, MultiSelect: true}, func(i int) *Element {
+				return Text(fmt.Sprintf("Item %d", i)).Height(float32(28 + i%3*8))
+			})
+			h := newScrollScreen(View(Column(list.Element.Fill()).Padding(8)), scale, true)
+			h.copies = 0
+			for _, dy := range []float32{12, 24, 16, -20, 40, -12} {
+				h.Send(fego.Event{Kind: fego.Scroll, X: (list.rect.X + 40) * scale, Y: (list.rect.Y + 40) * scale, DY: dy * scale})
+				checkScrollPixels(t, h)
+			}
+			if h.copies == 0 {
+				t.Fatalf("VirtualList did not reuse scroll pixels at scale %v left=%v", scale, leftBar)
+			}
+			list.keyDown(fego.Event{Kind: fego.KeyDown, Key: "a", Control: true})
+			if !list.allSelected || len(list.SelectedKeys()) != 200 {
+				t.Fatalf("Ctrl+A failed: allSelected=%v count=%d", list.allSelected, len(list.SelectedKeys()))
+			}
+			list.choose(3, false, true)
+			if list.isChosen(3) || len(list.SelectedKeys()) != 199 {
+				t.Fatal("toggle deselection under allSelected failed")
+			}
+			h.Close()
+		}
+	}
+}
+
+type flingFrameHost struct {
+	*scrollScreen
+	frames []func(time.Time)
+}
+
+func (f *flingFrameHost) OnFrame(fn func(time.Time)) func() {
+	idx := len(f.frames)
+	f.frames = append(f.frames, fn)
+	return func() { f.frames[idx] = nil }
+}
+
+func TestTouchFlingScrollMomentum(t *testing.T) {
+	rows := make([]*Element, 200)
+	for i := range rows {
+		rows[i] = Text(fmt.Sprintf("Row %d", i)).Height(32)
+	}
+	sv := ScrollView(Column(rows...)).Fill()
+	doc := View(sv)
+	f := &flingFrameHost{scrollScreen: &scrollScreen{Tester: &Tester{Document: doc, Width: 320, Height: 240, Scale: 1}}}
+	doc.Mount(f)
+	doc.live.frame(false)
+	for i := range 3 {
+		if i > 0 {
+			time.Sleep(6 * time.Millisecond)
+		}
+		f.Send(fego.Event{Kind: fego.Scroll, X: 40, Y: 40, DY: 36, ScrollPhase: 1})
+	}
+	beforeLift := sv.scroll
+	f.Send(fego.Event{Kind: fego.Scroll, X: 40, Y: 40, ScrollPhase: 2})
+	now := time.Now()
+	for step := range 40 {
+		now = now.Add(16 * time.Millisecond)
+		for _, fn := range f.frames {
+			if fn != nil {
+				fn(now)
+			}
+		}
+		_ = step
+	}
+	if sv.scroll <= beforeLift {
+		t.Fatalf("fling did not advance scroll after lift: before=%v after=%v", beforeLift, sv.scroll)
+	}
+	f.Close()
 }
 
 func powerOfTwo(scale float32) bool {

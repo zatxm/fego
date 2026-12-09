@@ -12,12 +12,21 @@ type inputVisualLine struct {
 	rune       int
 }
 
+type inputParagraph struct {
+	startByte, endByte int
+	startRune, endRune int
+	firstLine, endLine int
+}
+
 type inputWrap struct {
-	text        string
-	width, font float32
-	bold        bool
-	fitContent  bool
-	lines       []inputVisualLine
+	text         string
+	width, font  float32
+	bold         bool
+	fitContent   bool
+	lines        []inputVisualLine
+	paragraphs   []inputParagraph
+	scratchLines []inputVisualLine
+	scratchParas []inputParagraph
 }
 
 // WrappedTextArea is a multiline input with visual word wrapping.
@@ -48,19 +57,36 @@ func (e *Element) WrappedContentHeight() float32 {
 	return 20 + float32(len(lines))*v.inputLineHeight(font)
 }
 
-func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLine {
-	w := e.inputWrap
-	width = max(0, (width-2)*v.scale)
-	font *= v.scale
-	if w.text == e.text && w.width == width && w.font == font && w.bold == e.style.bold {
-		return w.lines
+func commonPrefixUTF8(a, b string) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
 	}
-	w.text, w.width, w.font, w.bold = e.text, width, font, e.style.bold
-	w.lines = w.lines[:0]
-	start, offset := 0, 0
-	for line := range strings.SplitSeq(e.text, "\n") {
+	for i > 0 && ((i < len(a) && !utf8.RuneStart(a[i])) || (i < len(b) && !utf8.RuneStart(b[i]))) {
+		i--
+	}
+	return i
+}
+
+func commonSuffixUTF8(a, b string) int {
+	n := min(len(a), len(b))
+	j := 0
+	for j < n && a[len(a)-1-j] == b[len(b)-1-j] {
+		j++
+	}
+	for j > 0 && ((len(a)-j > 0 && !utf8.RuneStart(a[len(a)-j])) || (len(b)-j > 0 && !utf8.RuneStart(b[len(b)-j]))) {
+		j--
+	}
+	return j
+}
+
+func (v *view) wrapParagraphText(segment string, startByte, startRune int, width, font float32, bold bool, lines []inputVisualLine, paras []inputParagraph) ([]inputVisualLine, []inputParagraph) {
+	pos, offset := startByte, startRune
+	for line := range strings.SplitSeq(segment, "\n") {
+		pByte, pRune, first := pos, offset, len(lines)
 		for {
-			end := v.fittingPrefix(line, width, font, w.bold)
+			end := v.fittingPrefix(line, width, font, bold)
 			if end == 0 && len(line) > 0 {
 				_, end = utf8.DecodeRuneInString(line)
 			}
@@ -72,17 +98,95 @@ func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLi
 					end = i + size
 				}
 			}
-			w.lines = append(w.lines, inputVisualLine{start, start + end, offset})
+			lines = append(lines, inputVisualLine{pos, pos + end, offset})
 			offset += utf8.RuneCountInString(line[:end])
-			start += end
+			pos += end
 			line = line[end:]
 			if line == "" {
 				break
 			}
 		}
-		start++
+		paras = append(paras, inputParagraph{pByte, pos, pRune, offset, first, len(lines)})
+		pos++
 		offset++
 	}
+	return lines, paras
+}
+
+func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLine {
+	w := e.inputWrap
+	width = max(0, (width-2)*v.scale)
+	font *= v.scale
+	if w.text == e.text && w.width == width && w.font == font && w.bold == e.style.bold {
+		return w.lines
+	}
+	oldText := w.text
+	sameStyle := w.width == width && w.font == font && w.bold == e.style.bold
+	w.text, w.width, w.font, w.bold = e.text, width, font, e.style.bold
+	if sameStyle && len(w.paragraphs) > 0 && oldText != "" && e.text != "" {
+		pLen := commonPrefixUTF8(oldText, e.text)
+		sLen := commonSuffixUTF8(oldText[pLen:], e.text[pLen:])
+		editStart, oldEnd := pLen, len(oldText)-sLen
+		p0 := sort.Search(len(w.paragraphs), func(i int) bool { return w.paragraphs[i].endByte >= editStart })
+		p1 := sort.Search(len(w.paragraphs), func(i int) bool { return w.paragraphs[i].endByte >= oldEnd })
+		if p0 < len(w.paragraphs) && p1 < len(w.paragraphs) {
+			byteDelta := len(e.text) - len(oldText)
+			segStartByte, segStartRune := w.paragraphs[p0].startByte, w.paragraphs[p0].startRune
+			segEndByte := w.paragraphs[p1].endByte + byteDelta
+			if segStartByte <= segEndByte && segEndByte <= len(e.text) {
+				w.scratchLines, w.scratchParas = v.wrapParagraphText(
+					e.text[segStartByte:segEndByte], segStartByte, segStartRune,
+					width, font, w.bold, w.scratchLines[:0], w.scratchParas[:0],
+				)
+				oldFirstLine, oldEndLine := w.paragraphs[p0].firstLine, w.paragraphs[p1].endLine
+				mLines, mParas := len(w.scratchLines), len(w.scratchParas)
+				lineDelta := mLines - (oldEndLine - oldFirstLine)
+				paraDelta := mParas - (p1 + 1 - p0)
+				oldMidRunes := w.paragraphs[p1].endRune - w.paragraphs[p0].startRune
+				newMidRunes := w.scratchParas[mParas-1].endRune - w.scratchParas[0].startRune
+				runeDelta := newMidRunes - oldMidRunes
+
+				for k := oldEndLine; k < len(w.lines); k++ {
+					w.lines[k].start += byteDelta
+					w.lines[k].end += byteDelta
+					w.lines[k].rune += runeDelta
+				}
+				oldLineCount := len(w.lines)
+				if lineDelta > 0 {
+					w.lines = append(w.lines, make([]inputVisualLine, lineDelta)...)
+					copy(w.lines[oldFirstLine+mLines:], w.lines[oldEndLine:oldLineCount])
+				} else if lineDelta < 0 {
+					copy(w.lines[oldFirstLine+mLines:], w.lines[oldEndLine:])
+					w.lines = w.lines[:oldLineCount+lineDelta]
+				}
+				copy(w.lines[oldFirstLine:oldFirstLine+mLines], w.scratchLines)
+
+				for k := p1 + 1; k < len(w.paragraphs); k++ {
+					w.paragraphs[k].startByte += byteDelta
+					w.paragraphs[k].endByte += byteDelta
+					w.paragraphs[k].startRune += runeDelta
+					w.paragraphs[k].endRune += runeDelta
+					w.paragraphs[k].firstLine += lineDelta
+					w.paragraphs[k].endLine += lineDelta
+				}
+				for k := range w.scratchParas {
+					w.scratchParas[k].firstLine += oldFirstLine
+					w.scratchParas[k].endLine += oldFirstLine
+				}
+				oldParaCount := len(w.paragraphs)
+				if paraDelta > 0 {
+					w.paragraphs = append(w.paragraphs, make([]inputParagraph, paraDelta)...)
+					copy(w.paragraphs[p0+mParas:], w.paragraphs[p1+1:oldParaCount])
+				} else if paraDelta < 0 {
+					copy(w.paragraphs[p0+mParas:], w.paragraphs[p1+1:])
+					w.paragraphs = w.paragraphs[:oldParaCount+paraDelta]
+				}
+				copy(w.paragraphs[p0:p0+mParas], w.scratchParas)
+				return w.lines
+			}
+		}
+	}
+	w.lines, w.paragraphs = v.wrapParagraphText(e.text, 0, 0, width, font, w.bold, w.lines[:0], w.paragraphs[:0])
 	return w.lines
 }
 

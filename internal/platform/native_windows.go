@@ -132,7 +132,10 @@ type windowsWindow struct {
 	highSurrogate            uint16
 	caret                    image.Rectangle
 	input, composing, closed bool
+	accessQueried            atomic.Bool
 }
+
+func (w *windowsWindow) AccessibilityActive() bool { return w.accessQueried.Load() }
 
 func winUTF16(s string) []uint16 { return append(utf16.Encode([]rune(s)), 0) }
 
@@ -283,11 +286,9 @@ func (w *windowsWindow) blit(dc uintptr, damage image.Rectangle) {
 	if damage.Empty() {
 		return
 	}
-	info := winBitmap{Size: 40, Width: int32(img.Stride / 4), Height: -int32(img.Rect.Dy()), Planes: 1, Bits: 32, Compression: 3, Masks: [3]uint32{0xff, 0xff00, 0xff0000}}
-	saved, _, _ := winSaveDC.Call(dc)
-	winClip.Call(dc, uintptr(damage.Min.X), uintptr(damage.Min.Y), uintptr(damage.Max.X), uintptr(damage.Max.Y))
-	winBlit.Call(dc, 0, 0, uintptr(img.Rect.Dx()), uintptr(img.Rect.Dy()), 0, 0, uintptr(img.Rect.Dx()), uintptr(img.Rect.Dy()), uintptr(unsafe.Pointer(unsafe.SliceData(img.Pix))), uintptr(unsafe.Pointer(&info)), 0, 0x00cc0020)
-	winRestoreDC.Call(dc, saved)
+	info := winBitmap{Size: 40, Width: int32(img.Stride / 4), Height: -int32(damage.Dy()), Planes: 1, Bits: 32, Compression: 3, Masks: [3]uint32{0xff, 0xff00, 0xff0000}}
+	rowPtr := unsafe.Pointer(&img.Pix[img.PixOffset(0, damage.Min.Y)])
+	winBlit.Call(dc, uintptr(damage.Min.X), uintptr(damage.Min.Y), uintptr(damage.Dx()), uintptr(damage.Dy()), uintptr(damage.Min.X), 0, uintptr(damage.Dx()), uintptr(damage.Dy()), uintptr(rowPtr), uintptr(unsafe.Pointer(&info)), 0, 0x00cc0020)
 	runtime.KeepAlive(img)
 }
 func (w *windowsWindow) SetTitle(s string) {
@@ -514,11 +515,16 @@ func windowProcedure(hwnd uintptr, message uint32, wp, lp uintptr) uintptr {
 			return 0
 		}
 	case 0x3d:
-		if int32(lp) == -4 && w.access != nil {
-			if object := w.access.object(0); object != nil {
-				result, _, _ := winAccResult.Call(uintptr(unsafe.Pointer(&iidAccessible[0])), wp, object.ptr)
-				accRelease(object.ptr)
-				return result
+		if int32(lp) == -4 {
+			if w.accessQueried.CompareAndSwap(false, true) {
+				emit(Event{Kind: AccessQuery})
+			}
+			if w.access != nil {
+				if object := w.access.object(0); object != nil {
+					result, _, _ := winAccResult.Call(uintptr(unsafe.Pointer(&iidAccessible[0])), wp, object.ptr)
+					accRelease(object.ptr)
+					return result
+				}
 			}
 		}
 	case 0x0f:

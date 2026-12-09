@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"math"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/zatxm/fego/v26"
@@ -23,6 +25,8 @@ type textSelection struct {
 	anchor, caret int
 	runs          []selectionRun
 	labels        map[*Element][2]int
+	maxRunH       float32
+	sortedY       bool
 }
 
 func visitSelectionLabels(e *Element, visit func(*Element)) {
@@ -93,6 +97,17 @@ func (v *view) layoutTextSelection() {
 		s.anchor, s.caret = 0, 0
 	}
 	s.text = next
+	s.sortedY, s.maxRunH = true, 0
+	for i := range s.runs {
+		r := &s.runs[i]
+		s.maxRunH = max(s.maxRunH, r.rect.H)
+		if i > 0 {
+			prev := s.runs[i-1].element.rect.Y + s.runs[i-1].rect.Y
+			if r.element.rect.Y+r.rect.Y < prev {
+				s.sortedY = false
+			}
+		}
+	}
 }
 
 func (v *view) appendSelectionRuns(s *textSelection, e *Element, start int) {
@@ -154,14 +169,39 @@ func (v *view) selectionPosition(x, y float32) int {
 	if y >= s.owner.rect.Y+s.owner.rect.H {
 		return len(s.text)
 	}
+	bestIdx := 0
 	best := &s.runs[0]
-	var closestY, closestX float32
-	for i := range s.runs {
+	closestY, closestX := float32(math.MaxFloat32), float32(math.MaxFloat32)
+	consider := func(i int) {
 		run := &s.runs[i]
 		rx, ry := run.element.rect.X+run.rect.X, run.element.rect.Y+run.rect.Y
 		dx, dy := max(0, rx-x, x-rx-run.rect.W), max(0, ry-y, y-ry-run.rect.H)
-		if i == 0 || dy < closestY || dy == closestY && dx < closestX {
-			best, closestY, closestX = run, dy, dx
+		if dy < closestY || (dy == closestY && (dx < closestX || dx == closestX && i < bestIdx)) {
+			best, bestIdx, closestY, closestX = run, i, dy, dx
+		}
+	}
+	if s.sortedY && len(s.runs) > 32 {
+		idx := sort.Search(len(s.runs), func(i int) bool {
+			r := &s.runs[i]
+			return r.element.rect.Y+r.rect.Y >= y
+		})
+		for j := idx; j < len(s.runs); j++ {
+			ry := s.runs[j].element.rect.Y + s.runs[j].rect.Y
+			if bestIdx < len(s.runs) && closestY < float32(math.MaxFloat32) && ry-y > closestY {
+				break
+			}
+			consider(j)
+		}
+		for j := min(idx-1, len(s.runs)-1); j >= 0; j-- {
+			ry := s.runs[j].element.rect.Y + s.runs[j].rect.Y
+			if closestY < float32(math.MaxFloat32) && y-(ry+s.maxRunH) > closestY {
+				break
+			}
+			consider(j)
+		}
+	} else {
+		for i := range s.runs {
+			consider(i)
 		}
 	}
 	font := v.font(best.element) * v.scale
@@ -171,9 +211,42 @@ func (v *view) selectionPosition(x, y float32) int {
 
 func (v *view) extendTextSelection(x, y float32) {
 	s := v.textSelect
-	if pos := v.selectionPosition(x, y); s.caret != pos {
-		s.caret = pos
+	pos := v.selectionPosition(x, y)
+	if s.caret == pos {
+		return
+	}
+	oldCaret := s.caret
+	s.caret = pos
+	if v.needsLayout || v.size.Empty() || len(s.runs) == 0 {
 		v.repaint(s.owner, false)
+		return
+	}
+	diffLo, diffHi := min(oldCaret, pos), max(oldCaret, pos)
+	i := sort.Search(len(s.runs), func(k int) bool {
+		r := &s.runs[k]
+		return r.start+len(r.text) > diffLo
+	})
+	v.scrolling = nil
+	damaged := false
+	for ; i < len(s.runs); i++ {
+		run := &s.runs[i]
+		if run.start >= diffHi {
+			break
+		}
+		a := max(0, diffLo-run.start)
+		b := min(len(run.text), diffHi-run.start)
+		if a >= b {
+			continue
+		}
+		font := v.font(run.element) * v.scale
+		x1, _ := v.text.Measure(run.text[:a], font, run.bold)
+		x2, _ := v.text.Measure(run.text[:b], font, run.bold)
+		r := Rect{run.element.rect.X + run.rect.X + x1/v.scale, run.element.rect.Y + run.rect.Y, (x2 - x1) / v.scale, run.rect.H}
+		v.damage(r.intersect(run.element.clip).pixels(v.scale).Inset(-2))
+		damaged = true
+	}
+	if damaged {
+		v.host.Invalidate()
 	}
 }
 

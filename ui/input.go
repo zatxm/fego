@@ -69,6 +69,9 @@ func (v *view) forget(subtree *Element) {
 	if v.popover.owner != nil && inside(v.popover.owner) {
 		v.closePopover()
 	}
+	if inside(v.fling.element) {
+		v.stopFling()
+	}
 }
 
 func (e *Element) interactive() bool {
@@ -218,10 +221,11 @@ func (v *view) input(ev fego.Event) {
 			if old != nil {
 				if old.onHover != nil {
 					old.onHover(-1, -1)
+				} else {
+					v.repaint(old, false)
 				}
-				v.repaint(old, false)
 			}
-			if e != nil {
+			if e != nil && e.onHover == nil {
 				v.repaint(e, false)
 			}
 		}
@@ -255,6 +259,7 @@ func (v *view) input(ev fego.Event) {
 			}
 		}
 	case fego.PointerDown:
+		v.stopFling()
 		if ev.Button != 1 {
 			return
 		}
@@ -378,17 +383,34 @@ func (v *view) input(ev fego.Event) {
 			}
 		}
 	case fego.Scroll:
+		if ev.ScrollPhase == 0 {
+			v.stopFling()
+		} else if ev.ScrollPhase == 2 {
+			if v.fling.element != nil && time.Since(v.fling.sampleAt) < 120*time.Millisecond && math.Abs(float64(v.fling.velocity)) >= 60 {
+				v.startFling()
+			} else {
+				v.stopFling()
+			}
+			return
+		}
 		e := scrollHit(root, x, y)
 		for e != nil {
 			if e.scrollable || e.kind == kList || e.kind == kTable || e.kind == kTree || e.kind == kVirtualList || e.multiline {
-				if next := max(0, min(e.maxScroll(), e.scroll+ev.DY/scale)); next != e.scroll {
+				delta := ev.DY / scale
+				if next := max(0, min(e.maxScroll(), e.scroll+delta)); next != e.scroll {
 					v.scrollRows(e, next)
+					if ev.ScrollPhase == 1 {
+						v.sampleFling(e, delta)
+					}
 					break
+				} else if ev.ScrollPhase == 1 {
+					v.fling.velocity = 0
 				}
 			}
 			e = e.parent
 		}
 	case fego.KeyDown:
+		v.stopFling()
 		if ev.Key == "Tab" {
 			v.focusNext(ev.Shift)
 			return
@@ -917,9 +939,21 @@ func (v *view) inputAdvance(text string, font float32) float32 {
 	return w / v.scale
 }
 
+const bulletMask = "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••"
+
+func passwordBullets(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= 64 {
+		return bulletMask[:n*3]
+	}
+	return strings.Repeat("•", n)
+}
+
 func inputDisplayLine(text string, password bool) string {
 	if password {
-		return strings.Repeat("•", utf8.RuneCountInString(text))
+		return passwordBullets(utf8.RuneCountInString(text))
 	}
 	return text
 }
@@ -963,31 +997,27 @@ func (v *view) textPosition(e *Element, x, y float32) int {
 		return line.rune + v.text.Hit(e.text[line.start:line.end], font*v.scale, e.style.bold, (x-inner.X)*v.scale)
 	}
 	hitX := (x - inner.X + e.scrollX) * v.scale
-	if e.kind == kEditor {
+	if e.kind == kEditor || (e.kind == kInput && e.multiline && e.inputWrap == nil) {
 		s := e.sourceIndex()
-		if row >= s.visibleCount() {
+		limit := s.count
+		if e.kind == kEditor {
+			limit = s.visibleCount()
+		}
+		if row >= limit {
 			return s.runes
 		}
-		line := s.source(row)
-		head := s.head(e.text, line)
-		return head.rune + v.text.Hit(e.text[head.pos:lineEnd(e.text, head.pos)], font*v.scale, false, hitX)
-	}
-	start, offset := 0, 0
-	for row > 0 {
-		at := strings.IndexByte(e.text[start:], '\n')
-		if at < 0 {
-			return utf8.RuneCountInString(e.text)
+		line := row
+		if e.kind == kEditor {
+			line = s.source(row)
 		}
-		offset += utf8.RuneCountInString(e.text[start:start+at]) + 1
-		start += at + 1
-		row--
+		head := s.head(e.text, line)
+		seg := e.text[head.pos:lineEnd(e.text, head.pos)]
+		if e.kind == kInput {
+			seg = inputDisplayLine(seg, e.password)
+		}
+		return head.rune + v.text.Hit(seg, font*v.scale, false, hitX)
 	}
-	end := strings.IndexByte(e.text[start:], '\n')
-	if end < 0 {
-		end = len(e.text) - start
-	}
-	line := inputDisplayLine(e.text[start:start+end], e.password)
-	return offset + v.text.Hit(line, font*v.scale, false, hitX)
+	return v.text.Hit(inputDisplayLine(e.text, e.password), font*v.scale, false, hitX)
 }
 
 func runeByteOffset(s string, n int) int {
@@ -1000,6 +1030,13 @@ func runeByteOffset(s string, n int) int {
 	return len(s)
 }
 
+func cursorByteOffset(s string, index *editorState, offset int) int {
+	if index != nil {
+		return index.byteAt(s, offset)
+	}
+	return runeByteOffset(s, offset)
+}
+
 func (v *view) caretPosition(e *Element, inner Rect) (float32, float32) {
 	if e.otpLength > 0 {
 		slot := e.otpSlot(min(e.cursor, e.otpLength-1))
@@ -1007,11 +1044,16 @@ func (v *view) caretPosition(e *Element, inner Rect) (float32, float32) {
 	}
 	font := v.font(e)
 	lineH := v.inputLineHeight(font)
-	if e.kind == kEditor {
+	if e.kind == kEditor || (e.kind == kInput && e.multiline && e.inputWrap == nil) {
 		s := e.sourceIndex()
 		i, line := s.locate(e.text, e.cursor)
 		part := e.text[line.pos : line.pos+runeByteOffset(e.text[line.pos:], e.cursor-line.rune)]
-		return inner.X + v.inputAdvance(part, font) - e.scrollX, inner.Y + float32(s.visual(i))*lineH - e.scroll
+		if e.kind == kInput {
+			part = inputDisplayLine(part, e.password)
+		} else {
+			i = s.visual(i)
+		}
+		return inner.X + v.inputAdvance(part, font) - e.scrollX, inner.Y + float32(i)*lineH - e.scroll
 	}
 	if e.inputWrap != nil {
 		lines := v.inputVisualLines(e, inner.W, font)
@@ -1022,10 +1064,7 @@ func (v *view) caretPosition(e *Element, inner Rect) (float32, float32) {
 		return inner.X + x, inner.Y + float32(row)*lineH - e.scroll
 	}
 	prefix := e.text[:runeByteOffset(e.text, e.cursor)]
-	row := strings.Count(prefix, "\n")
-	prefix = prefix[strings.LastIndexByte(prefix, '\n')+1:]
-	return inner.X + v.inputAdvance(inputDisplayLine(prefix, e.password), font) - e.scrollX,
-		inner.Y + float32(row)*lineH - e.scroll
+	return inner.X + v.inputAdvance(inputDisplayLine(prefix, e.password), font) - e.scrollX, inner.Y - e.scroll
 }
 
 func (v *view) inputCaretRect(e *Element, x, y float32) Rect {
@@ -1118,7 +1157,7 @@ func (v *view) replaceSelection(e *Element, text string) {
 	// Text input is bounded at its external clipboard/IME boundary.
 	length := 0
 	var state *editorState
-	if e.kind == kEditor {
+	if e.kind == kEditor || (e.kind == kInput && e.multiline && e.inputWrap == nil) {
 		state = e.sourceIndex()
 		length = state.runes
 	} else {
@@ -1141,6 +1180,8 @@ func (v *view) replaceSelection(e *Element, text string) {
 	} else {
 		start, end = runeByteOffset(e.text, a), runeByteOffset(e.text, b)
 	}
+	sameRow := e.kind == kInput && e.multiline && e.inputWrap == nil &&
+		!strings.ContainsRune(e.text[start:end], '\n') && !strings.ContainsRune(text, '\n')
 	e.remember(start, end, len(text))
 	if state != nil {
 		state.splice(e.text, a, b, start, end, text, newRunes)
@@ -1149,13 +1190,26 @@ func (v *view) replaceSelection(e *Element, text string) {
 	e.text = e.text[:start] + text + e.text[end:]
 	e.own().cursor = a + utf8.RuneCountInString(text)
 	e.own().anchor = e.cursor
-	v.edited(e, previousText)
+	v.edited(e, previousText, sameRow)
 }
-func (v *view) edited(e *Element, previousText string) {
+func (v *view) edited(e *Element, previousText string, sameRow bool) {
+	oldScroll, oldScrollX := e.scroll, e.scrollX
 	e.scroll = min(e.scroll, e.maxScroll())
 	v.revealInputCaret(e)
-	e.touchInputText(previousText, false)
 	v.updateCaret()
+	if sameRow && v.focused == e && !e.readOnly && e.kind == kInput && e.multiline && e.inputWrap == nil &&
+		!v.needsLayout && !v.size.Empty() && oldScroll == e.scroll && oldScrollX == e.scrollX &&
+		(previousText == "") == (e.text == "") && e.cursor == e.anchor {
+		inner := v.inputInner(e)
+		_, y := v.caretPosition(e, inner)
+		lineH := v.inputLineHeight(v.font(e))
+		v.accessDirty = true
+		v.scrolling = nil
+		v.damage(Rect{inner.X, y, inner.W, lineH}.intersect(e.clip).pixels(v.scale).Inset(-2))
+		v.host.Invalidate()
+	} else {
+		e.touchInputText(previousText, false)
+	}
 	if e.onChange != nil {
 		e.onChange(e.text)
 	}
@@ -1176,8 +1230,8 @@ func (v *view) revealInputCaret(e *Element) {
 func (v *view) editKey(e *Element, ev fego.Event) {
 	if e.readOnly {
 		if ev.Control || ev.Super {
-			switch strings.ToLower(ev.Key) {
-			case "x", "v", "z":
+			switch ev.Key {
+			case "x", "X", "v", "V", "z", "Z":
 				return
 			}
 		}
@@ -1189,42 +1243,34 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 	if e.kind == kEditor && v.sourceKey(e, ev) {
 		return
 	}
-	var rs []rune
 	command := ev.Control || ev.Super
 	var index *editorState
 	length := 0
-	if e.kind == kEditor {
+	if e.kind == kEditor || (e.kind == kInput && e.multiline && e.inputWrap == nil) {
 		index = e.sourceIndex()
 		length = index.runes
-		if command && (ev.Key == "ArrowLeft" || ev.Key == "ArrowRight") {
-			rs = []rune(e.text)
-		}
 	} else {
-		rs = []rune(e.text)
-		length = len(rs)
+		length = utf8.RuneCountInString(e.text)
 	}
 	if command {
-		switch strings.ToLower(ev.Key) {
-		case "a":
+		switch ev.Key {
+		case "a", "A":
 			e.own().anchor = 0
 			e.own().cursor = length
 			e.touch(false)
 			return
-		case "c", "x":
+		case "c", "C", "x", "X":
 			if e.password {
 				return
 			}
 			a, b := min(e.cursor, e.anchor), max(e.cursor, e.anchor)
-			if index != nil {
-				v.host.SetClipboard(e.text[index.byteAt(e.text, a):index.byteAt(e.text, b)])
-			} else {
-				v.host.SetClipboard(string(rs[a:b]))
-			}
-			if strings.ToLower(ev.Key) == "x" {
+			startB, endB := cursorByteOffset(e.text, index, a), cursorByteOffset(e.text, index, b)
+			v.host.SetClipboard(e.text[startB:endB])
+			if ev.Key == "x" || ev.Key == "X" {
 				v.replaceSelection(e, "")
 			}
 			return
-		case "v":
+		case "v", "V":
 			s := v.host.Clipboard()
 			if s == "" || len(s) > 4<<20 || v.focused != e || !v.available(e) {
 				return
@@ -1234,7 +1280,7 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 			}
 			v.replaceSelection(e, s)
 			return
-		case "z":
+		case "z", "Z":
 			if len(e.undo) > 0 {
 				last := e.undo[len(e.undo)-1]
 				previousText := e.text
@@ -1248,7 +1294,7 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 				e.own().undo = e.undo[:len(e.undo)-1]
 				e.own().cursor = utf8.RuneCountInString(e.text)
 				e.own().anchor = e.cursor
-				v.edited(e, previousText)
+				v.edited(e, previousText, false)
 			}
 			return
 		}
@@ -1278,18 +1324,38 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 		return
 	case "ArrowLeft":
 		e.own().cursor = max(0, e.cursor-1)
-		if command {
-			for e.cursor > 0 && e.cursor < length && unicode.IsSpace(rs[e.cursor]) {
-				e.own().cursor--
+		if command && e.cursor > 0 {
+			pos := cursorByteOffset(e.text, index, e.cursor)
+			if e.cursor < length {
+				for e.cursor > 0 {
+					r, _ := utf8.DecodeRuneInString(e.text[pos:])
+					if !unicode.IsSpace(r) {
+						break
+					}
+					_, size := utf8.DecodeLastRuneInString(e.text[:pos])
+					pos -= size
+					e.own().cursor--
+				}
 			}
-			for e.cursor > 0 && !unicode.IsSpace(rs[e.cursor-1]) {
+			for e.cursor > 0 {
+				r, size := utf8.DecodeLastRuneInString(e.text[:pos])
+				if unicode.IsSpace(r) {
+					break
+				}
+				pos -= size
 				e.own().cursor--
 			}
 		}
 	case "ArrowRight":
 		e.own().cursor = min(length, e.cursor+1)
-		if command {
-			for e.cursor < length && !unicode.IsSpace(rs[e.cursor]) {
+		if command && e.cursor < length {
+			pos := cursorByteOffset(e.text, index, e.cursor)
+			for e.cursor < length {
+				r, size := utf8.DecodeRuneInString(e.text[pos:])
+				if unicode.IsSpace(r) {
+					break
+				}
+				pos += size
 				e.own().cursor++
 			}
 		}
@@ -1300,9 +1366,9 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 			_, line := index.locate(e.text, e.cursor)
 			e.own().cursor = line.rune
 		} else {
-			for e.cursor > 0 && rs[e.cursor-1] != '\n' {
-				e.own().cursor--
-			}
+			pos := runeByteOffset(e.text, e.cursor)
+			nl := strings.LastIndexByte(e.text[:pos], '\n') + 1
+			e.own().cursor -= utf8.RuneCountInString(e.text[nl:pos])
 		}
 	case "End":
 		if command {
@@ -1311,9 +1377,9 @@ func (v *view) editKey(e *Element, ev fego.Event) {
 			_, line := index.locate(e.text, e.cursor)
 			e.own().cursor = line.rune + utf8.RuneCountInString(e.text[line.pos:lineEnd(e.text, line.pos)])
 		} else {
-			for e.cursor < length && rs[e.cursor] != '\n' {
-				e.own().cursor++
-			}
+			pos := runeByteOffset(e.text, e.cursor)
+			le := lineEnd(e.text, pos)
+			e.own().cursor += utf8.RuneCountInString(e.text[pos:le])
 		}
 	case "ArrowUp", "ArrowDown":
 		x, y := v.caretPosition(e, v.inputInner(e))

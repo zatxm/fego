@@ -38,14 +38,18 @@ type VirtualListOptions struct {
 	Reorder func(indices []int, before int)
 }
 
+const vlistPageSize = 256
+
 type VirtualListView struct {
 	*Element
 	options      VirtualListOptions
 	build        func(int) *Element
 	rows         map[int]*Element
-	heights      map[int]float64
-	sums         map[int]float64
+	heightPages  map[int]*[vlistPageSize]float64
+	sumPages     map[int]*[vlistPageSize]float64
+	heightCount  int
 	chosen       map[int]struct{}
+	allSelected  bool
 	first, last  int
 	endRequested bool
 	dragY        float32
@@ -113,7 +117,7 @@ func (l *VirtualListView) Refresh() *VirtualListView {
 	clear(l.rows)
 	clear(l.children)
 	l.children = l.children[:0]
-	l.heights, l.sums = nil, nil
+	l.heightPages, l.sumPages, l.heightCount = nil, nil, 0
 	l.first, l.last = -1, -1
 	l.lead = min(l.lead, l.options.Count-1)
 	l.anchor = -1
@@ -135,9 +139,18 @@ func (l *VirtualListView) RefreshFrom(first int) {
 		}
 	}
 	l.children = slices.DeleteFunc(l.children, func(row *Element) bool { return int(row.rowIndex) >= first })
-	for index := range l.heights {
-		if index >= first {
-			l.setHeightDelta(index, 0)
+	for pi, page := range l.heightPages {
+		base := pi * vlistPageSize
+		if base+vlistPageSize <= first {
+			continue
+		}
+		for j := max(0, first-base); j < vlistPageSize; j++ {
+			if page[j] != 0 {
+				l.setHeightDelta(base+j, 0)
+			}
+		}
+		if base >= first && l.heightPages != nil {
+			delete(l.heightPages, pi)
 		}
 	}
 	l.touch(true)
@@ -153,7 +166,27 @@ func (l *VirtualListView) OnSubmit(fn func(index int)) *VirtualListView {
 	return l
 }
 
+func (l *VirtualListView) isChosen(key int) bool {
+	_, ok := l.chosen[key]
+	if l.allSelected {
+		return !ok
+	}
+	return ok
+}
+
 func (l *VirtualListView) SelectedKeys() []int {
+	if l.allSelected {
+		keys := make([]int, 0, max(0, l.options.Count-len(l.chosen)))
+		for j := range l.options.Count {
+			if l.selectable(j) && l.isChosen(l.key(j)) {
+				keys = append(keys, l.key(j))
+			}
+		}
+		if l.options.Key != nil {
+			slices.Sort(keys)
+		}
+		return keys
+	}
 	keys := make([]int, 0, len(l.chosen))
 	for key := range l.chosen {
 		keys = append(keys, key)
@@ -163,6 +196,7 @@ func (l *VirtualListView) SelectedKeys() []int {
 }
 
 func (l *VirtualListView) resetSelection(count int) {
+	l.allSelected = false
 	if count < len(l.chosen)/4 {
 		l.chosen = nil
 	} else {
@@ -204,21 +238,44 @@ func (l *VirtualListView) SetCount(count int, follow bool) *VirtualListView {
 		} else if headers < cap(l.options.Headers)/4 {
 			l.options.Headers = slices.Clone(l.options.Headers)
 		}
-		if count == 0 || count < len(l.heights)/4 {
+		if count == 0 {
+			l.heightPages, l.sumPages, l.heightCount = nil, nil, 0
+		} else if count < l.heightCount/4 {
 			// Rebuild a small prefix without undoing every discarded measurement.
-			heights := l.heights
-			l.heights, l.sums = nil, nil
-			for index := range count {
-				l.setHeightDelta(index, heights[index])
+			oldPages := l.heightPages
+			l.heightPages, l.sumPages, l.heightCount = nil, nil, 0
+			for pi, page := range oldPages {
+				base := pi * vlistPageSize
+				if base >= count {
+					continue
+				}
+				limit := min(vlistPageSize, count-base)
+				for j := range limit {
+					if v := page[j]; v != 0 {
+						l.setHeightDelta(base+j, v)
+					}
+				}
 			}
 		} else {
-			for index := range l.heights {
-				if index >= count {
-					l.setHeightDelta(index, 0)
+			for pi, page := range l.heightPages {
+				base := pi * vlistPageSize
+				if base+vlistPageSize <= count {
+					continue
+				}
+				for j := max(0, count-base); j < vlistPageSize; j++ {
+					if page[j] != 0 {
+						l.setHeightDelta(base+j, 0)
+					}
+				}
+				if base >= count && l.heightPages != nil {
+					delete(l.heightPages, pi)
 				}
 			}
 		}
-		if l.options.Key == nil {
+		if count == 0 {
+			l.allSelected = false
+			l.chosen = nil
+		} else if l.options.Key == nil {
 			selected := len(l.chosen)
 			for key := range l.chosen {
 				if key >= count {
@@ -272,10 +329,33 @@ func (l *VirtualListView) ScrollIntoView(index int) {
 	}
 }
 
+func (l *VirtualListView) heightDelta(i int) float64 {
+	if l.heightPages == nil {
+		return 0
+	}
+	if page := l.heightPages[i/vlistPageSize]; page != nil {
+		return page[i%vlistPageSize]
+	}
+	return 0
+}
+
+func (l *VirtualListView) sumAt(p int) float64 {
+	if l.sumPages == nil {
+		return 0
+	}
+	if page := l.sumPages[p/vlistPageSize]; page != nil {
+		return page[p%vlistPageSize]
+	}
+	return 0
+}
+
 func (l *VirtualListView) top(i int) float64 {
 	offset := float64(i) * float64(l.options.EstimatedHeight)
+	if l.sumPages == nil {
+		return offset
+	}
 	for ; i > 0; i -= i & -i {
-		offset += l.sums[i]
+		offset += l.sumAt(i)
 	}
 	return offset
 }
@@ -283,16 +363,18 @@ func (l *VirtualListView) top(i int) float64 {
 func (l *VirtualListView) index(y float32) int {
 	count := l.options.Count
 	estimate := float64(l.options.EstimatedHeight)
-	if len(l.sums) == 0 {
+	if len(l.sumPages) == 0 {
 		return min(count, max(0, int(float64(y)/estimate)))
 	}
 	i := 0
 	offset := float64(0)
 	for step := 1 << (bits.Len(uint(count)) - 1); step > 0; step >>= 1 {
 		next := i + step
-		nextOffset := offset + float64(step)*estimate + l.sums[next]
-		if next <= count && nextOffset <= float64(y) {
-			i, offset = next, nextOffset
+		if next <= count {
+			nextOffset := offset + float64(step)*estimate + l.sumAt(next)
+			if nextOffset <= float64(y) {
+				i, offset = next, nextOffset
+			}
 		}
 	}
 	return i
@@ -303,23 +385,38 @@ func (l *VirtualListView) measure(i int, height float32) {
 }
 
 func (l *VirtualListView) setHeightDelta(i int, delta float64) {
-	old := l.heights[i]
+	old := l.heightDelta(i)
 	if old == delta {
 		return
 	}
-	if l.heights == nil {
-		l.heights, l.sums = make(map[int]float64), make(map[int]float64)
+	if l.heightPages == nil {
+		l.heightPages = make(map[int]*[vlistPageSize]float64)
+		l.sumPages = make(map[int]*[vlistPageSize]float64)
 	}
-	if delta == 0 {
-		delete(l.heights, i)
-	} else {
-		l.heights[i] = delta
+	pi := i / vlistPageSize
+	hp := l.heightPages[pi]
+	if hp == nil {
+		hp = new([vlistPageSize]float64)
+		l.heightPages[pi] = hp
 	}
+	hp[i%vlistPageSize] = delta
+	if old == 0 && delta != 0 {
+		l.heightCount++
+	} else if old != 0 && delta == 0 {
+		l.heightCount--
+	}
+	if l.heightCount == 0 {
+		l.heightPages, l.sumPages = nil, nil
+		return
+	}
+	diff := delta - old
 	for p := i + 1; p > 0 && p < math.MaxInt32; p += p & -p {
-		l.sums[p] += delta - old
-		if l.sums[p] == 0 {
-			delete(l.sums, p)
+		sp := l.sumPages[p/vlistPageSize]
+		if sp == nil {
+			sp = new([vlistPageSize]float64)
+			l.sumPages[p/vlistPageSize] = sp
 		}
+		sp[p%vlistPageSize] += diff
 	}
 }
 
@@ -423,12 +520,21 @@ func (l *VirtualListView) layout(v *view, r, clip Rect, remeasure bool) {
 		}
 		row := l.rows[i]
 		y := float32(l.top(i) - float64(l.scroll))
-		v.layout(row, Rect{r.X, r.Y + y, r.W, float32(l.top(i+1) - l.top(i))}, bodyClip)
+		rh := float32(l.top(i+1) - l.top(i))
+		if !remeasure && row.rect.X == r.X && row.rect.W == r.W && row.rect.H == rh && rh > 0 && r.W > 0 {
+			v.moveLayout(row, r.Y+y, bodyClip)
+		} else {
+			v.layout(row, Rect{r.X, r.Y + y, r.W, rh}, bodyClip)
+		}
 		l.children = append(l.children, row)
 	}
 	if pinned >= 0 {
 		row := l.rows[pinned]
-		v.layout(row, pinnedBox, clip)
+		if !remeasure && row.rect.X == pinnedBox.X && row.rect.W == pinnedBox.W && row.rect.H == pinnedBox.H && pinnedBox.H > 0 && pinnedBox.W > 0 {
+			v.moveLayout(row, pinnedBox.Y, clip)
+		} else {
+			v.layout(row, pinnedBox, clip)
+		}
 		l.children = append(l.children, row)
 	}
 	for i, row := range l.rows {
@@ -470,12 +576,17 @@ func (l *VirtualListView) choose(i int, extend, toggle bool) {
 		if !toggle {
 			l.resetSelection(last - first + 1)
 		}
-		if l.chosen == nil {
+		if !l.allSelected && l.chosen == nil {
 			l.chosen = make(map[int]struct{})
 		}
 		for j := first; j <= last; j++ {
 			if l.selectable(j) {
-				l.chosen[l.key(j)] = struct{}{}
+				k := l.key(j)
+				if l.allSelected {
+					delete(l.chosen, k)
+				} else {
+					l.chosen[k] = struct{}{}
+				}
 			}
 		}
 	case l.options.MultiSelect && toggle:
@@ -538,12 +649,8 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 		direction = -1
 	default:
 		if (ev.Key == "a" || ev.Key == "A") && l.options.MultiSelect && (ev.Control || ev.Super) {
-			l.chosen = make(map[int]struct{})
-			for j := range l.options.Count {
-				if l.selectable(j) {
-					l.chosen[l.key(j)] = struct{}{}
-				}
-			}
+			l.allSelected = true
+			l.chosen = nil
 			l.touch(false)
 			if l.onSelection != nil {
 				l.onSelection(l.SelectedKeys())
@@ -552,7 +659,8 @@ func (l *VirtualListView) keyDown(ev fego.Event) {
 		}
 		if l.options.Name != nil && !ev.Control && !ev.Super && utf8.RuneCountInString(ev.Key) == 1 {
 			prefix := strings.ToLower(ev.Key)
-			for distance := 1; distance <= l.options.Count; distance++ {
+			limit := min(l.options.Count, 4096)
+			for distance := 1; distance <= limit; distance++ {
 				row := (max(-1, i) + distance) % l.options.Count
 				if l.selectable(row) && strings.HasPrefix(strings.ToLower(l.options.Name(row)), prefix) {
 					l.choose(row, false, false)
@@ -576,10 +684,11 @@ func (l *VirtualListView) drop(source, before int) {
 		return
 	}
 	rows := []int{source}
-	if _, selected := l.chosen[l.key(source)]; selected && len(l.chosen) > 1 {
+	multi := (!l.allSelected && len(l.chosen) > 1) || (l.allSelected && l.options.Count-len(l.chosen) > 1)
+	if l.isChosen(l.key(source)) && multi {
 		rows = rows[:0]
 		for i := range l.options.Count {
-			if _, ok := l.chosen[l.key(i)]; ok && l.selectable(i) {
+			if l.selectable(i) && l.isChosen(l.key(i)) {
 				rows = append(rows, i)
 			}
 		}

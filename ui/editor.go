@@ -526,7 +526,7 @@ func (v *view) editCarets(e *Element, text, key string) bool {
 	e.text = out.String()
 	e.markEditorEdit()
 	state.folds = state.folds[:0]
-	v.edited(e, previousText)
+	v.edited(e, previousText, false)
 	return true
 }
 

@@ -60,8 +60,8 @@ type chartTooltipEntry struct {
 	color       Color
 }
 
-func drawChartTooltip(p *Painter, x, y float32, label string, entries []chartTooltipEntry) {
-	bounds, theme := p.Bounds(), p.theme
+func chartTooltipBox(p *Painter, x, y float32, label string, entries []chartTooltipEntry) Rect {
+	bounds := p.Bounds()
 	width := float32(128)
 	if tw, _ := p.Measure(label, 12, true); tw+20 > width {
 		width = tw + 20
@@ -74,12 +74,20 @@ func drawChartTooltip(p *Painter, x, y float32, label string, entries []chartToo
 	width = min(width, bounds.W-16)
 	height := min(bounds.H-16, float32(29+20*len(entries)))
 	if width <= 0 || height <= 0 {
-		return
+		return Rect{}
 	}
-	box := Rect{max(8, min(bounds.W-width-8, x+10)), max(8, min(bounds.H-height-8, y)), width, height}
+	return Rect{max(8, min(bounds.W-width-8, x+10)), max(8, min(bounds.H-height-8, y)), width, height}
+}
+
+func drawChartTooltip(p *Painter, x, y float32, label string, entries []chartTooltipEntry) Rect {
+	box := chartTooltipBox(p, x, y, label, entries)
+	if box.W <= 0 || box.H <= 0 {
+		return Rect{}
+	}
+	theme := p.theme
 	border := theme.Border
 	border.A /= 2
-	p.Shadow(box, 8)
+	p.panelShadow(box, 8, theme.Background.A == 255)
 	p.RoundRect(box, 8, border)
 	p.RoundRect(Rect{box.X + 1, box.Y + 1, box.W - 2, box.H - 2}, 7, theme.Background)
 	p.Label(label, box.X+10, box.Y+8, 12, theme.Text, true)
@@ -93,4 +101,5 @@ func drawChartTooltip(p *Painter, x, y float32, label string, entries []chartToo
 		tw, _ := p.Measure(entry.value, 12, true)
 		p.Label(entry.value, max(box.X+26, box.X+box.W-tw-10), y, 12, theme.Text, true)
 	}
+	return box
 }

@@ -288,6 +288,8 @@ type xBackend struct {
 	resizes                                                                                      bool
 	quit, ran                                                                                    bool
 	err                                                                                          error
+	moveWin, scrollWin                                                                           *xWindow
+	moveEv, scrollEv                                                                             Event
 }
 
 type xWindow struct {
@@ -316,7 +318,10 @@ type xWindow struct {
 	unrestored, restScratch []image.Rectangle
 	preeditSpot             xPoint
 	title                   string
+	accessMu                sync.Mutex
 	access                  *atspiBridge
+	accessPtr               atomic.Pointer[atspiBridge]
+	accessReady             chan struct{}
 	accessTried             bool
 }
 
@@ -452,6 +457,7 @@ func (b *xBackend) Open(o Options, emit func(Event)) (Window, error) {
 	}
 	xl.mapWindow(b.display, id)
 	xl.flush(b.display)
+	x.startAccessibility()
 	emit(Event{Kind: Resize, Width: w, Height: h, Scale: b.scale})
 	return x, nil
 }
@@ -470,6 +476,7 @@ func (b *xBackend) Run() error {
 			purego.SyscallN(xRaw.nextEvent, b.callArgs[:]...)
 			b.event(e)
 		}
+		b.flushCoalesced()
 		b.emitResizes()
 		if !b.quit {
 			if err := b.wait(b.reclaimUploads(time.Now())); err != nil {
@@ -508,9 +515,39 @@ func (b *xBackend) openConn() error {
 
 // Retained X11 pixels stay on the server when a large client upload buffer
 // is discarded. Only pending large buffers set a deadline for the event loop.
+func (b *xBackend) flushMove() {
+	if w := b.moveWin; w != nil {
+		b.moveWin = nil
+		if !w.closed {
+			w.emit(b.moveEv)
+		}
+	}
+}
+
+func (b *xBackend) flushScroll() {
+	if w := b.scrollWin; w != nil {
+		b.scrollWin = nil
+		if !w.closed {
+			w.emit(b.scrollEv)
+		}
+	}
+}
+
+func (b *xBackend) flushCoalesced() {
+	b.flushMove()
+	b.flushScroll()
+}
+
 func (b *xBackend) reclaimUploads(now time.Time) time.Duration {
 	next := time.Duration(-1)
 	for _, w := range b.windows {
+		w.graphics.trimScratch(now)
+		if at := w.graphics.scratchDeadline(); !at.IsZero() {
+			wait := at.Sub(now)
+			if wait > 0 && (next < 0 || wait < next) {
+				next = wait
+			}
+		}
 		if w.uploadIdleAt.IsZero() {
 			continue
 		}
@@ -570,8 +607,8 @@ func (b *xBackend) wait(timeout time.Duration) error {
 			}
 		}
 		for _, w := range b.windows {
-			if w.access != nil {
-				w.access.drain(func(e Event) {
+			if a := w.accessPtr.Load(); a != nil {
+				a.drain(func(e Event) {
 					if !w.closed {
 						w.emit(e)
 					}
@@ -788,13 +825,21 @@ func (b *xBackend) event(raw *xEvent) {
 			}
 		}
 		w.emit(Event{Kind: Focus, Focused: w.focused})
-	case xMotion, xButtonPress, xButtonRelease:
+	case xMotion:
+		e := (*xKeyEvent)(unsafe.Pointer(raw))
+		v := xModifiers(e.State)
+		v.Kind = PointerMove
+		v.X, v.Y = float32(e.X), float32(e.Y)
+		b.flushScroll()
+		if b.moveWin != nil && b.moveWin != w {
+			b.flushMove()
+		}
+		b.moveWin, b.moveEv = w, v
+	case xButtonPress, xButtonRelease:
 		e := (*xKeyEvent)(unsafe.Pointer(raw))
 		v := xModifiers(e.State)
 		v.X, v.Y = float32(e.X), float32(e.Y)
-		if a.Kind == xMotion {
-			v.Kind = PointerMove
-		} else if e.Code >= 4 && e.Code <= 7 {
+		if e.Code >= 4 && e.Code <= 7 {
 			if a.Kind == xButtonRelease {
 				return
 			}
@@ -809,15 +854,26 @@ func (b *xBackend) event(raw *xEvent) {
 			case 7:
 				v.DX = 40
 			}
-		} else {
-			v.Kind = PointerDown
-			if a.Kind == xButtonRelease {
-				v.Kind = PointerUp
+			b.flushMove()
+			if b.scrollWin == w && b.scrollEv.Shift == v.Shift && b.scrollEv.Control == v.Control && b.scrollEv.Alt == v.Alt && b.scrollEv.Super == v.Super {
+				b.scrollEv.X, b.scrollEv.Y = v.X, v.Y
+				b.scrollEv.DX += v.DX
+				b.scrollEv.DY += v.DY
+			} else {
+				b.flushScroll()
+				b.scrollWin, b.scrollEv = w, v
 			}
-			v.Button = int(e.Code)
+			return
 		}
+		b.flushCoalesced()
+		v.Kind = PointerDown
+		if a.Kind == xButtonRelease {
+			v.Kind = PointerUp
+		}
+		v.Button = int(e.Code)
 		w.emit(v)
 	case xKeyPress, xKeyRelease:
+		b.flushCoalesced()
 		w.key((*xKeyEvent)(unsafe.Pointer(raw)), a.Kind == xKeyPress)
 	}
 }
@@ -1297,10 +1353,14 @@ func (w *xWindow) dispose(destroy bool) {
 	}
 	w.graphics.close()
 	w.render.close(w.b.display)
+	w.accessMu.Lock()
 	w.closed = true
-	if w.access != nil {
-		w.access.close()
-		w.access = nil
+	access := w.access
+	w.access = nil
+	w.accessPtr.Store(nil)
+	w.accessMu.Unlock()
+	if access != nil {
+		access.close()
 	}
 	delete(w.b.windows, w.id)
 	if w.b.clipboardOwner == w {
@@ -1353,13 +1413,14 @@ func (w *xWindow) Clipboard() string {
 	defer func() { b.transfer = nil }()
 	xl.deleteProperty(b.display, w.id, b.clipProperty)
 	xl.convertSelection(b.display, b.clipboardAtom, t.target, b.clipProperty, w.id, 0)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(500 * time.Millisecond)
 	for !t.done && !b.quit {
 		for !t.done && xl.pending(b.display) > 0 {
 			var e xEvent
 			xl.nextEvent(b.display, &e)
 			b.event(&e)
 		}
+		b.flushCoalesced()
 		left := time.Until(deadline)
 		if t.done || left <= 0 {
 			break

@@ -1,9 +1,9 @@
 package ui
 
 import (
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // tooltipDelay is how long the pointer rests on an element before its
@@ -104,21 +104,14 @@ func (v *view) showTip(t *Element) {
 			if j > 0 {
 				wrapped.WriteByte('\n')
 			}
-			runes := []rune(line)
-			for len(runes) > 0 {
-				// Measure only the prefix that can fit a line, even for very long paths.
-				n := 1
-				for n < len(runes) {
-					w, _ := v.text.Measure(string(runes[:n]), size, false)
-					if w > limit {
-						break
-					}
-					n = min(2*n, len(runes))
+			for len(line) > 0 {
+				end := v.text.FitWidth(line, size, false, limit)
+				if end == 0 {
+					_, end = utf8.DecodeRuneInString(line)
 				}
-				end := max(1, sort.Search(n, func(i int) bool { w, _ := v.text.Measure(string(runes[:i+1]), size, false); return w > limit }))
-				wrapped.WriteString(string(runes[:end]))
-				runes = runes[end:]
-				if len(runes) > 0 {
+				wrapped.WriteString(line[:end])
+				line = line[end:]
+				if len(line) > 0 {
 					wrapped.WriteByte('\n')
 				}
 			}

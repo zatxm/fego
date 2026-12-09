@@ -1,10 +1,11 @@
 package ui
 
-import "strings"
-
 func (v *view) measure(e *Element) (w, h float32) {
 	if e.hidden {
 		return
+	}
+	if v.inLayout && v.layoutGen != 0 && e.measureGen == v.layoutGen {
+		return e.measureW, e.measureH
 	}
 	s := &e.style
 	font := v.font(e)
@@ -142,6 +143,9 @@ func (v *view) measure(e *Element) (w, h float32) {
 	}
 	if s.maxH > 0 {
 		h = min(h, s.maxH)
+	}
+	if v.inLayout && v.layoutGen != 0 {
+		e.measureGen, e.measureW, e.measureH = v.layoutGen, w, h
 	}
 	return
 }
@@ -350,7 +354,11 @@ func (v *view) moveLayout(e *Element, y float32, clip Rect) {
 		v.layout(e, e.rect, clip)
 		return
 	}
-	if e.kind != kBox {
+	if e.kind != kBox && e.kind != kVirtualRow {
+		return
+	}
+	if e.pagination == pageBar {
+		v.layout(e, e.rect, clip)
 		return
 	}
 	s := &e.style
@@ -364,6 +372,9 @@ func (v *view) moveLayout(e *Element, y float32, clip Rect) {
 			v.moveLayout(child, inner.Y+child.layoutY, clip.intersect(inner))
 		}
 		return
+	}
+	if e.kind == kVirtualRow || s.dir == stacked {
+		clip = clip.intersect(inner)
 	}
 	for _, c := range e.children {
 		v.moveLayout(c, inner.Y+c.layoutY, clip)
@@ -436,8 +447,10 @@ func (e *Element) maxScroll() float32 {
 			lines = e.sourceIndex().visibleCount()
 		} else if e.inputWrap != nil && e.view != nil {
 			lines = len(e.view.inputVisualLines(e, e.view.inputInner(e).W, font))
+		} else if e.multiline {
+			lines = e.sourceIndex().count
 		} else {
-			lines = strings.Count(e.text, "\n") + 1
+			lines = 1
 		}
 		height := e.rect.H
 		if e.floatingLabel != "" && e.captionControl() != nil {

@@ -179,7 +179,7 @@ func (v *view) paintToasts(p *Painter) {
 			continue
 		}
 		if i == 0 {
-			p.Shadow(r, 8)
+			p.panelShadow(r, 8, t.Surface.A == 255)
 		}
 		p.frame(r, 8, t.Border, t.Surface)
 		if i != 0 {

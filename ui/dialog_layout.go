@@ -53,6 +53,7 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 	header, body := panel.children[0], panel.children[1]
 	clear(v.dialogLines)
 	body.scrollable, body.style.h = false, 0
+	v.beginMeasurePass()
 	width := max(1, bounds.W-panel.style.padding[1]-panel.style.padding[3])
 	if len(panel.children) == 3 {
 		bar := panel.children[2]
@@ -65,12 +66,14 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 			}
 			bar.style.dir = grid
 			bar.style.columns = max(1, int((width+bar.style.gap)/(widest+bar.style.gap)))
+			v.beginMeasurePass()
 		}
 	}
 	// Lay out once for the actual widths allocated to nested labels, including
 	// growing columns and the title beside its close button.
 	v.layout(panel, bounds, screen)
 	v.wrapDialogLabels(panel, bounds.X+bounds.W-panel.style.padding[1])
+	v.beginMeasurePass()
 	_, natural := v.measure(panel)
 	bounds.H = min(natural, max(0, screen.H-32))
 	bounds.Y = (screen.H - bounds.H) / 2
@@ -82,6 +85,7 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 	}
 	if _, h := v.measure(body); body.growth(false) == 0 && h > available {
 		body.scrollable, body.style.h = true, max(1, available)
+		v.beginMeasurePass()
 	} else {
 		body.scroll = 0
 	}

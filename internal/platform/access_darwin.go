@@ -296,24 +296,33 @@ func macTextRange(n AccessNode) NSRange {
 	return NSRange{Location: uint64(len(utf16.Encode(runes[:start]))), Length: uint64(len(utf16.Encode(runes[start:end])))}
 }
 
+func macQueryAccess(w *cocoaWindow) {
+	if w.accessQueried.CompareAndSwap(false, true) && w.events != nil {
+		w.events(Event{Kind: AccessQuery})
+	}
+}
+
 func macAccessViewMethods() []objc.MethodDef {
 	return []objc.MethodDef{
 		{Cmd: macSel("isAccessibilityElement"), Fn: func(objc.ID, objc.SEL) bool { return true }},
 		{Cmd: macSel("accessibilityRole"), Fn: func(objc.ID, objc.SEL) objc.ID { return macString("AXGroup") }},
 		{Cmd: macSel("accessibilityChildren"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
 			if w := macWindow(self); w != nil {
+				macQueryAccess(w)
 				return macAccessChildren(w, 0, false)
 			}
 			return 0
 		}},
 		{Cmd: macSel("accessibilityFocusedUIElement"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
 			if w := macWindow(self); w != nil {
+				macQueryAccess(w)
 				return macAccessFocused(w)
 			}
 			return self
 		}},
 		{Cmd: macSel("accessibilityHitTest:"), Fn: func(self objc.ID, _ objc.SEL, point NSPoint) objc.ID {
 			if w := macWindow(self); w != nil {
+				macQueryAccess(w)
 				return macAccessHit(w, point)
 			}
 			return self

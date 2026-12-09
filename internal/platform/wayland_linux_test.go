@@ -400,3 +400,62 @@ func TestWaylandIdleReleaseDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestWaylandSpareReleaseDeadline(t *testing.T) {
+	at := time.Now()
+	window := func(change func(*waylandWindow)) *waylandWindow {
+		front := &waylandBuffer{busy: true, valid: true}
+		spare := &waylandBuffer{}
+		w := &waylandWindow{activated: true, direct: true, lastCommit: at, front: front}
+		w.buffers[0], w.buffers[1] = front, spare
+		change(w)
+		return w
+	}
+	w := window(func(*waylandWindow) {})
+	if got := w.idleDeadline(); !got.IsZero() {
+		t.Fatalf("activated window reported idleDeadline %v", got)
+	}
+	if got := w.spareDeadline(); !got.Equal(at.Add(waylandSpareRelease)) {
+		t.Fatalf("spare deadline = %v, want %v", got, at.Add(waylandSpareRelease))
+	}
+	for name, change := range map[string]func(*waylandWindow){
+		"spare busy":    func(w *waylandWindow) { w.buffers[1].busy = true },
+		"no spare":      func(w *waylandWindow) { w.buffers[1] = nil },
+		"painting":      func(w *waylandWindow) { w.painting = w.front },
+		"no front":      func(w *waylandWindow) { w.front = nil },
+		"closed window": func(w *waylandWindow) { w.closed = true },
+	} {
+		if got := window(change).spareDeadline(); !got.IsZero() {
+			t.Errorf("%s: spare released at %v", name, got)
+		}
+	}
+}
+
+func TestWaylandBeginBufferSkipDamage(t *testing.T) {
+	rect := image.Rect(0, 0, 20, 20)
+	frontImg := image.NewRGBA(rect)
+	backImg := image.NewRGBA(rect)
+	for i := 0; i < len(frontImg.Pix); i += 4 {
+		frontImg.Pix[i], frontImg.Pix[i+1], frontImg.Pix[i+2], frontImg.Pix[i+3] = 200, 100, 50, 255
+		backImg.Pix[i], backImg.Pix[i+1], backImg.Pix[i+2], backImg.Pix[i+3] = 9, 9, 9, 9
+	}
+	front := &waylandBuffer{img: *frontImg, busy: true, valid: true}
+	back := &waylandBuffer{img: *backImg}
+	w := &waylandWindow{
+		configured: true,
+		pixels:     rect.Size(),
+		front:      front,
+	}
+	w.buffers[0], w.buffers[1] = front, back
+	skip := image.Rect(4, 5, 12, 13)
+	got := w.beginBufferSkip([]image.Rectangle{skip})
+	if got != back {
+		t.Fatalf("expected back buffer, got %p", got)
+	}
+	if p := got.img.RGBAAt(2, 2); p != (color.RGBA{200, 100, 50, 255}) {
+		t.Fatalf("retained pixel outside damage = %v, want front copy", p)
+	}
+	if p := got.img.RGBAAt(6, 7); p != (color.RGBA{9, 9, 9, 9}) {
+		t.Fatalf("damaged pixel copied unnecessarily: got %v, want untouched 9", p)
+	}
+}

@@ -72,3 +72,43 @@ func TestFitTextAreaReportsContentHeightWithoutInternalScroll(t *testing.T) {
 		t.Fatalf("width change should reduce the required height: %v -> %v", height, wider)
 	}
 }
+
+func TestWrappedTextAreaIncrementalRewrapMatchesFull(t *testing.T) {
+	base := "First paragraph with enough words to wrap across multiple visual lines.\n" +
+		"Second paragraph 中文 testing UTF-8 wrapping behavior cleanly.\n" +
+		"Third final line."
+	field := WrappedTextArea(base).Width(200).Height(220)
+	tt := NewTester(Column(field), 300, 260)
+	defer tt.Close()
+	v := tt.Document.live
+	font := v.font(field)
+	inner := v.inputInner(field)
+	_ = v.inputVisualLines(field, inner.W, font)
+
+	variants := []string{
+		"First paragraph with enough words to wrap across multiple visual lines.\n" +
+			"Second paragraph 中文 UPDATED UTF-8 wrapping behavior cleanly.\n" +
+			"Third final line.",
+		"First paragraph merged with Second paragraph 中文 UPDATED UTF-8 wrapping behavior cleanly.\nThird final line.",
+		"Prefix " + base + "\nFourth added paragraph",
+		"Short",
+		"",
+		base,
+	}
+	for _, txt := range variants {
+		field.SetText(txt)
+		got := append([]inputVisualLine(nil), v.inputVisualLines(field, inner.W, font)...)
+		ref := WrappedTextArea(txt).Width(200).Height(220)
+		refView := NewTester(Column(ref), 300, 260)
+		want := refView.Document.live.inputVisualLines(ref, refView.Document.live.inputInner(ref).W, font)
+		if len(got) != len(want) {
+			t.Fatalf("line count mismatch for %q: got=%d want=%d", txt, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("line %d mismatch for %q: got=%+v want=%+v", i, txt, got[i], want[i])
+			}
+		}
+		refView.Close()
+	}
+}

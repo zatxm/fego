@@ -39,7 +39,8 @@ func PieChart(slices []Slice, onSelect func(int)) *Element {
 	}
 	selected, hovered := -1, -1
 	var paths []Path
-	var size Rect
+	var size, tipRect Rect
+	var hasTipRect bool
 	var cx, cy, radius float32
 	canvas := chartCanvas(420, 280, func(p *Painter) {
 		bounds, theme := p.Bounds(), p.Theme()
@@ -76,20 +77,79 @@ func PieChart(slices []Slice, onSelect func(int)) *Element {
 		if active < 0 {
 			active = selected
 		}
+		tipRect = Rect{}
+		hasTipRect = true
 		if active >= 0 {
 			part := parts[active]
 			ink := chartInk(theme, part.Color, active)
 			p.StrokePath(&paths[active], 2, ink)
-			entry := chartTooltipEntry{"Value", strconv.FormatFloat(part.Value, 'g', 6, 64), ink}
-			drawChartTooltip(p, cx, cy-radius/2, part.Label, []chartTooltipEntry{entry})
+			entries := [1]chartTooltipEntry{{"Value", strconv.FormatFloat(part.Value, 'g', 6, 64), ink}}
+			tipRect = drawChartTooltip(p, cx, cy-radius/2, part.Label, entries[:])
 		}
 	}).Label("Pie chart")
+	damageActiveChange := func(oldActive, newActive int, touchAccess bool) {
+		v := canvas.view
+		if v == nil {
+			return
+		}
+		if touchAccess {
+			v.accessDirty = true
+		}
+		if v.needsLayout || v.size.Empty() || !hasTipRect || len(paths) != len(parts) || size.W <= 0 || size.H <= 0 {
+			v.repaint(canvas, false)
+			return
+		}
+		v.scrolling = nil
+		clip := canvas.clip.pixels(v.scale)
+		damageLocal := func(r Rect) {
+			if r.W <= 0 || r.H <= 0 {
+				return
+			}
+			r.X += canvas.rect.X
+			r.Y += canvas.rect.Y
+			v.damage(r.pixels(v.scale).Inset(-1).Intersect(clip))
+		}
+		if oldActive != newActive {
+			if oldActive >= 0 && oldActive < len(paths) {
+				pt := &paths[oldActive]
+				damageLocal(Rect{pt.min.X - 4, pt.min.Y - 4, pt.max.X - pt.min.X + 8, pt.max.Y - pt.min.Y + 8})
+			}
+			if newActive >= 0 && newActive < len(paths) {
+				pt := &paths[newActive]
+				damageLocal(Rect{pt.min.X - 4, pt.min.Y - 4, pt.max.X - pt.min.X + 8, pt.max.Y - pt.min.Y + 8})
+			}
+		}
+		oldTip := tipRect
+		var nextTip Rect
+		if newActive >= 0 && newActive < len(parts) {
+			part := parts[newActive]
+			ink := chartInk(v.theme, part.Color, newActive)
+			entries := [1]chartTooltipEntry{{"Value", strconv.FormatFloat(part.Value, 'g', 6, 64), ink}}
+			lp := Painter{bounds: Rect{W: canvas.rect.W, H: canvas.rect.H}, text: v.text, mono: &v.mono, theme: v.theme}
+			nextTip = chartTooltipBox(&lp, cx, cy-radius/2, part.Label, entries[:])
+		}
+		tipRect = nextTip
+		if oldTip.W > 0 && oldTip.H > 0 {
+			damageLocal(Rect{oldTip.X - 6, oldTip.Y - 4, oldTip.W + 12, oldTip.H + 12})
+		}
+		if nextTip.W > 0 && nextTip.H > 0 {
+			damageLocal(Rect{nextTip.X - 6, nextTip.Y - 4, nextTip.W + 12, nextTip.H + 12})
+		}
+		v.host.Invalidate()
+	}
+	activePart := func() int {
+		if hovered >= 0 {
+			return hovered
+		}
+		return selected
+	}
 	selectPart := func(i int) {
 		if i < 0 || i >= len(parts) || selected == i {
 			return
 		}
+		oldActive := activePart()
 		selected = i
-		canvas.touch(false)
+		damageActiveChange(oldActive, activePart(), true)
 		if onSelect != nil {
 			onSelect(parts[i].index)
 		}
@@ -113,10 +173,9 @@ func PieChart(slices []Slice, onSelect func(int)) *Element {
 	canvas.own().onPoint = func(x, y float32) { selectPart(partAt(x, y)) }
 	canvas.own().onHover = func(x, y float32) {
 		if i := partAt(x, y); i != hovered {
+			oldActive := activePart()
 			hovered = i
-			if canvas.view != nil {
-				canvas.view.repaint(canvas, false)
-			}
+			damageActiveChange(oldActive, activePart(), false)
 		}
 	}
 	canvas.own().onNavigate = func(key string) {

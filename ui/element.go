@@ -148,6 +148,8 @@ type Element struct {
 	disabled, hidden, primary bool
 	selectableText            bool
 	measuredHeight            float32 // retained virtual row
+	measureGen                uint32
+	measureW, measureH        float32
 	onClick                   func()
 	scroll, contentH          float32
 	scrollable                bool
@@ -431,8 +433,50 @@ func (e *Element) Children(children ...*Element) *Element {
 	return e
 }
 func (e *Element) Append(children ...*Element) *Element {
-	all := append(append([]*Element(nil), e.children...), children...)
-	return e.Children(all...)
+	if len(children) == 0 {
+		return e
+	}
+	var seen map[*Element]bool
+	if len(children) > 8 {
+		seen = make(map[*Element]bool, len(children))
+	}
+	for i, c := range children {
+		if c == nil || c == e || c.parent != nil || c.view != nil {
+			panic("ui: child must have one parent")
+		}
+		if seen != nil {
+			if seen[c] {
+				panic("ui: child must have one parent")
+			}
+			seen[c] = true
+		} else {
+			for j := range i {
+				if children[j] == c {
+					panic("ui: child must have one parent")
+				}
+			}
+		}
+	}
+	for p := e; p != nil; p = p.parent {
+		if seen != nil {
+			if seen[p] {
+				panic("ui: cyclic widget tree")
+			}
+		} else {
+			for _, c := range children {
+				if p == c {
+					panic("ui: cyclic widget tree")
+				}
+			}
+		}
+	}
+	for _, c := range children {
+		c.parent = e
+		c.attach(e.view)
+	}
+	e.children = append(e.children, children...)
+	e.touch(true)
+	return e
 }
 func (e *Element) attach(v *view) {
 	if e.busy != nil && e.view != v {

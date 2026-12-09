@@ -73,13 +73,17 @@ type animationClock interface {
 	After(time.Duration, func()) func()
 }
 
+type frameClock interface {
+	OnFrame(func(time.Time)) func()
+}
+
 // Animate schedules a transition on the window's UI thread. The returned
 // function cancels it and must also be called on the UI thread.
 func Animate(window animationClock, duration time.Duration, curve Easing, apply func(float64)) func() {
 	return Timeline(window, TimelineTrack{Duration: duration, Curve: curve, Apply: apply})
 }
 
-// Timeline runs tracks with one timer, skipping timestamps already elapsed.
+// Timeline runs tracks with one timer or frame callback, skipping timestamps already elapsed.
 func Timeline(window animationClock, tracks ...TimelineTrack) func() {
 	type activeTrack struct {
 		TimelineTrack
@@ -104,10 +108,11 @@ func Timeline(window animationClock, tracks ...TimelineTrack) func() {
 	start := time.Now()
 	var stop func()
 	cancelled := false
-	var tick func()
-	tick = func() {
+	fc, hasFrame := any(window).(frameClock)
+	var tick func() bool
+	tick = func() bool {
 		if cancelled {
-			return
+			return true
 		}
 		elapsed := time.Since(start)
 		next := duration
@@ -132,18 +137,30 @@ func Timeline(window animationClock, tracks ...TimelineTrack) func() {
 			}
 			t.Apply(value)
 			if cancelled {
-				return
+				return true
 			}
 		}
 		if elapsed < duration {
-			stop = window.After(max(0, next-time.Since(start)), tick)
+			if !hasFrame {
+				stop = window.After(max(0, next-time.Since(start)), func() { tick() })
+			}
+			return false
 		}
+		return true
 	}
-	tick()
+	if !tick() && hasFrame {
+		stop = fc.OnFrame(func(time.Time) {
+			if tick() && stop != nil {
+				stop()
+				stop = nil
+			}
+		})
+	}
 	return func() {
 		cancelled = true
 		if stop != nil {
 			stop()
+			stop = nil
 		}
 	}
 }

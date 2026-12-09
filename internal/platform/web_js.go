@@ -221,7 +221,7 @@ func (w *webWindow) bind() {
 					}
 					if w.dragScrolling {
 						x, y := ev.X, ev.Y
-						ev.Kind, ev.X, ev.Y = Scroll, w.dragOrigin[0], w.dragOrigin[1]
+						ev.Kind, ev.ScrollPhase, ev.X, ev.Y = Scroll, 1, w.dragOrigin[0], w.dragOrigin[1]
 						ev.DX, ev.DY = w.dragLast[0]-x, w.dragLast[1]-y
 						w.dragLast = [2]float32{x, y}
 					} else {
@@ -230,6 +230,9 @@ func (w *webWindow) bind() {
 				case PointerUp, PointerCancel:
 					if w.dragScrolling {
 						w.dragScrolling = false
+						if kind == PointerUp {
+							w.send(Event{Kind: Scroll, ScrollPhase: 2, X: w.dragOrigin[0], Y: w.dragOrigin[1]})
+						}
 						return
 					}
 				}

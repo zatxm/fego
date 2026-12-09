@@ -110,7 +110,7 @@ func TestVirtualListCompactsMeasurementsAfterShrink(t *testing.T) {
 		offsets[i] = list.top(i)
 	}
 	list.SetCount(retained, false)
-	if len(list.heights) != retained || len(list.chosen) != retained || cap(list.options.Headers) > 8 {
+	if list.heightCount != retained || len(list.chosen) != retained || cap(list.options.Headers) > 8 {
 		t.Fatal("shrinking the collection did not compact retained state")
 	}
 	for i, offset := range offsets {
@@ -119,7 +119,7 @@ func TestVirtualListCompactsMeasurementsAfterShrink(t *testing.T) {
 		}
 	}
 	list.SetCount(0, false)
-	if list.heights != nil || list.sums != nil || list.options.Headers != nil || list.chosen != nil {
+	if list.heightPages != nil || list.sumPages != nil || list.heightCount != 0 || list.allSelected || list.options.Headers != nil || list.chosen != nil {
 		t.Fatal("empty list retained its measurements, headers or index selections")
 	}
 }

@@ -556,3 +556,28 @@ func TestATSPIEventFilterNames(t *testing.T) {
 		}
 	}
 }
+
+func TestATSPILazyQueryAndDrain(t *testing.T) {
+	woke := 0
+	a := &atspiBridge{wake: func() { woke++ }}
+	a.update("Lazy", image.Rect(0, 0, 200, 100), image.Point{}, nil)
+	if a.active() || woke != 0 {
+		t.Fatalf("empty bridge active=%v woke=%d", a.active(), woke)
+	}
+	a.requestSync(false)
+	if !a.active() || woke != 1 {
+		t.Fatalf("requestSync active=%v woke=%d", a.active(), woke)
+	}
+	var events []Event
+	a.drain(func(e Event) { events = append(events, e) })
+	if len(events) != 1 || events[0].Kind != AccessQuery {
+		t.Fatalf("drained=%+v want single AccessQuery", events)
+	}
+	a.update("Lazy", image.Rect(0, 0, 200, 100), image.Point{}, []AccessNode{{ID: 1, Role: "button", Label: "OK"}})
+	a.requestSync(false)
+	events = nil
+	a.drain(func(e Event) { events = append(events, e) })
+	if woke != 1 || len(events) != 0 {
+		t.Fatalf("populated bridge re-queried: woke=%d events=%+v", woke, events)
+	}
+}

@@ -122,6 +122,8 @@ func (w *mobileWindow) SetTextInputState(text string, start, end int, password, 
 		w.stateChanged()
 	}
 }
+func (w *mobileWindow) AccessibilityActive() bool { return w.accessibility }
+
 func (w *mobileWindow) SetAccessibility(nodes []AccessNode) {
 	if slices.Equal(w.access, nodes) {
 		return
@@ -192,10 +194,14 @@ func fe_frame(width, height C.int, scale C.float, reset, accessible C.int) *C.ch
 	}
 	w.inFrame = true
 	defer func() { w.inFrame = false }()
+	wasAccessible := w.accessibility
 	if reset != 0 || accessible == 2 || w.accessibility != (accessible != 0) {
 		w.accessibility = accessible != 0
 		if w.accessibility {
 			w.pending.Access = &w.access
+			if !wasAccessible || accessible == 2 {
+				w.send(Event{Kind: AccessQuery})
+			}
 		} else {
 			w.pending.Access = nil
 		}
@@ -251,6 +257,7 @@ func fe_touch(kind C.int, px, py C.float) {
 		e.Kind = PointerMove
 		if w.scroll {
 			e.Kind = Scroll
+			e.ScrollPhase = 1
 			e.DX, e.DY = w.lastX-x, w.lastY-y
 			e.X, e.Y = w.startX, w.startY
 		}
@@ -261,6 +268,9 @@ func fe_touch(kind C.int, px, py C.float) {
 		w.touch = false
 		if w.scroll {
 			w.scroll = false
+			if kind == 2 {
+				w.send(Event{Kind: Scroll, X: w.startX, Y: w.startY, ScrollPhase: 2})
+			}
 			return
 		}
 		e.Kind = PointerUp

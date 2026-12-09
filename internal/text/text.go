@@ -101,11 +101,18 @@ type System struct {
 	sources       []*source
 	buffer        sfnt.Buffer
 	faces         map[faceKey]font.Face
+	faceOrder     [maxFaces]faceKey
+	faceHead      int
 	glyphs        map[glyphKey]*glyph
+	glyphOrder    [maxGlyphs]glyphKey
+	glyphHead     int
 	asciiFace     faceKey
 	asciiGlyphs   [128]*glyph
 	glyphBytes    int
+	maskSlab      []byte
 	coverage      map[coverageKey]*source
+	coverageOrder [maxGlyphs]coverageKey
+	coverageHead  int
 	asciiSources  [2][128]*source
 	kerns         [512]kernEntry
 	layouts       map[layoutKey]*layout
@@ -124,6 +131,7 @@ type System struct {
 	blend         [256]glyphBlend
 	blendEpoch    uint32
 	sprites       map[spriteKey][]byte
+	spriteOrder   []spriteKey
 	spriteBytes   int
 }
 
@@ -183,13 +191,25 @@ func (s *System) Close() error {
 	}
 	s.sources = nil
 	s.faces = nil
+	clear(s.faceOrder[:])
+	s.faceHead = 0
 	s.glyphs = nil
+	clear(s.glyphOrder[:])
+	s.glyphHead = 0
+	s.glyphBytes = 0
+	s.maskSlab = nil
 	s.sprites = nil
+	s.spriteOrder = nil
+	s.spriteBytes = 0
 	clear(s.asciiGlyphs[:])
 	s.asciiFace = faceKey{}
 	s.layouts = nil
 	clear(s.layoutOrder[:])
+	s.layoutHead = 0
+	s.layoutBytes = 0
 	s.coverage = nil
+	clear(s.coverageOrder[:])
+	s.coverageHead = 0
 	s.asciiSources = [2][128]*source{}
 	s.kerns = [512]kernEntry{}
 	s.regular, s.cjk = [2]*source{}, [2]*source{}
@@ -328,6 +348,102 @@ func (s *System) Hit(text string, size float32, bold bool, x float32) int {
 		byteOffset = end
 	}
 	return offset
+}
+
+// FitWidth returns the maximum UTF-8 character boundary byte offset n in text
+// (stopping at any newline) such that Measure(text[:n], size, bold) <= maxWidth.
+func (s *System) FitWidth(text string, size float32, bold bool, maxWidth float32) int {
+	q := fontSize(size)
+	if q == 0 || len(text) == 0 || maxWidth <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	weight := 0
+	if bold {
+		weight = 1
+	}
+	if norm.NFC.IsNormalString(text) {
+		x := int64(0)
+		var previous *source
+		var prevIndex sfnt.GlyphIndex
+		for pos, r := range text {
+			switch r {
+			case '\r':
+				continue
+			case '\n', '\u2028', '\u2029':
+				return pos
+			case '\t':
+				space := s.glyph(glyphKey{s.latin(weight), q, ' '}).advance
+				nextX := x
+				if step := int64(space) * 4; step > 0 {
+					nextX = (x/step + 1) * step
+				}
+				if float32(nextX)/64 > maxWidth {
+					return pos
+				}
+				x = nextX
+				previous = nil
+				continue
+			}
+			src := s.selectSource(r, bold)
+			g := s.glyph(glyphKey{src, q, r})
+			nextX := x
+			if previous == src {
+				nextX += int64(s.kern(src, q, prevIndex, g.index))
+			}
+			nextX += int64(g.advance)
+			if float32(nextX)/64 > maxWidth {
+				return pos
+			}
+			x = nextX
+			previous, prevIndex = src, g.index
+		}
+		return len(text)
+	}
+	var it norm.Iter
+	it.InitString(norm.NFC, text)
+	x := int64(0)
+	byteOffset := 0
+	var previous *source
+	var prevIndex sfnt.GlyphIndex
+	for !it.Done() {
+		segment := it.Next()
+		nextX := x
+		segPrev, segPrevIdx := previous, prevIndex
+		for _, r := range string(segment) {
+			switch r {
+			case '\r':
+				continue
+			case '\n', '\u2028', '\u2029':
+				return byteOffset
+			case '\t':
+				space := s.glyph(glyphKey{s.latin(weight), q, ' '}).advance
+				if step := int64(space) * 4; step > 0 {
+					nextX = (nextX/step + 1) * step
+				}
+				segPrev = nil
+				continue
+			}
+			src := s.selectSource(r, bold)
+			g := s.glyph(glyphKey{src, q, r})
+			if segPrev == src {
+				nextX += int64(s.kern(src, q, segPrevIdx, g.index))
+			}
+			nextX += int64(g.advance)
+			segPrev, segPrevIdx = src, g.index
+		}
+		if float32(nextX)/64 > maxWidth {
+			return byteOffset
+		}
+		x = nextX
+		previous, prevIndex = segPrev, segPrevIdx
+		byteOffset = it.Pos()
+	}
+	return len(text)
 }
 
 // LineHeight is the stable baseline step for separately painted input rows.
@@ -505,13 +621,13 @@ func (s *System) copySprite(dst *image.RGBA, r image.Rectangle, g *glyph, under 
 		sprite := image.RGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
 		s.drawGlyph(&sprite, sprite.Rect, g.mask, g.mask.Rect.Min)
 		if s.spriteBytes+len(pix) > maxSpriteBytes {
-			clear(s.sprites)
-			s.spriteBytes = 0
+			s.evictSpritesFor(len(pix))
 		}
 		if s.sprites == nil {
 			s.sprites = make(map[spriteKey][]byte)
 		}
 		s.sprites[key] = pix
+		s.spriteOrder = append(s.spriteOrder, key)
 		s.spriteBytes += len(pix)
 	}
 	at := dst.PixOffset(r.Min.X, r.Min.Y)
@@ -519,6 +635,45 @@ func (s *System) copySprite(dst *image.RGBA, r image.Rectangle, g *glyph, under 
 		copy(dst.Pix[at:at+4*w], pix[4*w*y:4*w*(y+1)])
 		at += dst.Stride
 	}
+}
+
+func (s *System) evictSpritesFor(needed int) {
+	kept := 0
+	for i, k := range s.spriteOrder {
+		if s.spriteBytes+needed <= maxSpriteBytes {
+			copy(s.spriteOrder, s.spriteOrder[i:])
+			kept = len(s.spriteOrder) - i
+			clear(s.spriteOrder[kept:])
+			s.spriteOrder = s.spriteOrder[:kept]
+			return
+		}
+		if p, ok := s.sprites[k]; ok {
+			s.spriteBytes -= len(p)
+			delete(s.sprites, k)
+		}
+	}
+	clear(s.spriteOrder)
+	s.spriteOrder = s.spriteOrder[:0]
+	s.spriteBytes = 0
+}
+
+func (s *System) dropSpritesForGlyph(g *glyph) {
+	if len(s.sprites) == 0 {
+		return
+	}
+	kept := s.spriteOrder[:0]
+	for _, k := range s.spriteOrder {
+		if k.glyph == g {
+			if p, ok := s.sprites[k]; ok {
+				s.spriteBytes -= len(p)
+				delete(s.sprites, k)
+			}
+			continue
+		}
+		kept = append(kept, k)
+	}
+	clear(s.spriteOrder[len(kept):])
+	s.spriteOrder = kept
 }
 
 func finite(v float32) bool { return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) }
@@ -534,14 +689,45 @@ func (s *System) face(key faceKey) font.Face {
 	if f := s.faces[key]; f != nil {
 		return f
 	}
-	if len(s.faces) == maxFaces {
-		clear(s.faces)
+	if len(s.faces) >= maxFaces {
+		old := s.faceOrder[s.faceHead]
+		delete(s.faces, old)
 	}
 	f, _ := opentype.NewFace(key.source.font, &opentype.FaceOptions{
 		Size: float64(key.size) / 64, DPI: 72, Hinting: font.HintingFull,
 	})
 	s.faces[key] = f
+	s.faceOrder[s.faceHead] = key
+	s.faceHead = (s.faceHead + 1) % maxFaces
 	return f
+}
+
+func (s *System) evictOneGlyph(skip glyphKey) bool {
+	n := len(s.glyphs)
+	if n == 0 {
+		return false
+	}
+	for range maxGlyphs {
+		slot := s.glyphHead
+		k := s.glyphOrder[slot]
+		s.glyphHead = (s.glyphHead + 1) % maxGlyphs
+		if k == skip {
+			continue
+		}
+		if g, ok := s.glyphs[k]; ok {
+			delete(s.glyphs, k)
+			if g.mask != nil {
+				s.glyphBytes -= len(g.mask.Pix)
+			}
+			if k.r >= 0 && k.r < 128 && s.asciiFace == (faceKey{k.source, k.size}) && s.asciiGlyphs[k.r] == g {
+				s.asciiGlyphs[k.r] = nil
+			}
+			s.dropSpritesForGlyph(g)
+			s.glyphOrder[slot] = glyphKey{}
+			return true
+		}
+	}
+	return false
 }
 
 func (s *System) glyph(key glyphKey) *glyph {
@@ -564,15 +750,29 @@ func (s *System) glyph(key glyphKey) *glyph {
 		return g
 	}
 	if len(s.glyphs) >= maxGlyphs {
-		clear(s.glyphs)
-		clear(s.asciiGlyphs[:])
-		s.glyphBytes = 0
-		clear(s.sprites)
-		s.spriteBytes = 0
+		if !s.evictOneGlyph(glyphKey{}) {
+			clear(s.glyphs)
+			clear(s.glyphOrder[:])
+			s.glyphHead = 0
+			clear(s.asciiGlyphs[:])
+			s.glyphBytes = 0
+			clear(s.sprites)
+			s.spriteOrder = s.spriteOrder[:0]
+			s.spriteBytes = 0
+		}
 	}
 	index, _ := key.source.font.GlyphIndex(&s.buffer, key.r)
 	advance, _ := key.source.font.GlyphAdvance(&s.buffer, index, key.size, font.HintingFull)
 	g := &glyph{index: index, advance: advance}
+	slot := (s.glyphHead + len(s.glyphs)) % maxGlyphs
+	// Find an empty slot if skip rotation left occupied entries ahead.
+	for s.glyphOrder[slot] != (glyphKey{}) {
+		if _, ok := s.glyphs[s.glyphOrder[slot]]; !ok {
+			break
+		}
+		slot = (slot + 1) % maxGlyphs
+	}
+	s.glyphOrder[slot] = key
 	s.glyphs[key] = g
 	if ascii {
 		s.asciiGlyphs[key.r] = g
@@ -588,14 +788,32 @@ func (s *System) rasterize(key glyphKey, g *glyph) {
 	}
 	n := r.Dx() * r.Dy()
 	if s.glyphBytes+n > maxGlyphBytes {
-		clear(s.glyphs)
-		clear(s.asciiGlyphs[:])
-		s.glyphBytes = 0
-		clear(s.sprites)
-		s.spriteBytes = 0
-		s.glyphs[key] = g
+		evicted := false
+		for s.glyphBytes+n > maxGlyphBytes {
+			if !s.evictOneGlyph(key) {
+				break
+			}
+			evicted = true
+		}
+		if s.glyphBytes+n > maxGlyphBytes {
+			// Handles synthetic tests or oversized glyphs exceeding the entire budget.
+			s.glyphBytes = 0
+		}
+		if evicted || s.glyphBytes == 0 {
+			clear(s.asciiGlyphs[:])
+		}
 	}
-	g.mask = image.NewAlpha(r)
+	const slabSize = 32 << 10
+	if n <= 4096 {
+		if cap(s.maskSlab)-len(s.maskSlab) >= 0 && len(s.maskSlab) < n {
+			s.maskSlab = make([]byte, slabSize)
+		}
+		pix := s.maskSlab[:n:n]
+		s.maskSlab = s.maskSlab[n:]
+		g.mask = &image.Alpha{Pix: pix, Stride: r.Dx(), Rect: r}
+	} else {
+		g.mask = image.NewAlpha(r)
+	}
 	draw.Draw(g.mask, g.mask.Bounds(), mask, at, draw.Src)
 	if lut := glyphContrast(key.size); lut != nil {
 		for i, v := range g.mask.Pix {
@@ -881,8 +1099,11 @@ func (s *System) selectSourceSlow(r rune, bold bool) *source {
 		}
 	}
 	if len(s.coverage) >= maxGlyphs {
-		clear(s.coverage)
+		old := s.coverageOrder[s.coverageHead]
+		delete(s.coverage, old)
 	}
+	s.coverageOrder[s.coverageHead] = key
+	s.coverageHead = (s.coverageHead + 1) % maxGlyphs
 	s.coverage[key] = src
 	return src
 }
@@ -898,6 +1119,51 @@ func (s *System) contains(src *source, r rune) bool {
 type candidate struct {
 	path  string
 	index int
+}
+
+type sharedFont struct {
+	font *sfnt.Font
+	file io.Closer
+	refs int
+}
+
+type sharedFontRef struct {
+	key    candidate
+	sf     *sharedFont
+	closed bool
+}
+
+var sharedFontMu sync.Mutex
+var sharedFontCache = make(map[candidate]*sharedFont)
+
+func (r *sharedFontRef) Close() error {
+	sharedFontMu.Lock()
+	defer sharedFontMu.Unlock()
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.sf.refs--
+	if r.sf.refs <= 0 {
+		delete(sharedFontCache, r.key)
+		return r.sf.file.Close()
+	}
+	return nil
+}
+
+func (r *sharedFontRef) released() bool {
+	sharedFontMu.Lock()
+	defer sharedFontMu.Unlock()
+	if !r.closed {
+		return false
+	}
+	if r.sf.refs > 0 {
+		return true
+	}
+	if rel, ok := r.sf.file.(interface{ released() bool }); ok {
+		return rel.released()
+	}
+	return true
 }
 
 // Platform lookups resolve installed fonts without assuming their file paths.
@@ -919,6 +1185,17 @@ func (s *System) openCandidates(candidates []candidate) *source {
 				return src
 			}
 		}
+		sharedFontMu.Lock()
+		sf := sharedFontCache[c]
+		if sf != nil {
+			sf.refs++
+			sharedFontMu.Unlock()
+			src := &source{font: sf.font, file: &sharedFontRef{key: c, sf: sf}, name: c.path, index: c.index}
+			s.sources = append(s.sources, src)
+			return src
+		}
+		sharedFontMu.Unlock()
+
 		r, f, err := openFontFile(c.path)
 		if err != nil {
 			continue
@@ -933,7 +1210,21 @@ func (s *System) openCandidates(candidates []candidate) *source {
 			f.Close()
 			continue
 		}
-		src := &source{font: parsed, file: f, name: c.path, index: c.index}
+
+		sharedFontMu.Lock()
+		if existing := sharedFontCache[c]; existing != nil {
+			existing.refs++
+			sharedFontMu.Unlock()
+			f.Close()
+			src := &source{font: existing.font, file: &sharedFontRef{key: c, sf: existing}, name: c.path, index: c.index}
+			s.sources = append(s.sources, src)
+			return src
+		}
+		sf = &sharedFont{font: parsed, file: f, refs: 1}
+		sharedFontCache[c] = sf
+		sharedFontMu.Unlock()
+
+		src := &source{font: parsed, file: &sharedFontRef{key: c, sf: sf}, name: c.path, index: c.index}
 		s.sources = append(s.sources, src)
 		return src
 	}
