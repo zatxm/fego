@@ -2,6 +2,7 @@ package text
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -10,11 +11,16 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/sfnt"
 )
 
 func testSystem(t testing.TB) *System {
@@ -573,5 +579,76 @@ func TestSharedFontRefCount(t *testing.T) {
 	}
 	if err := s2.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSharedNamedFontRefCount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "font.ttf")
+	if err := os.WriteFile(path, goregular.TTF, 0600); err != nil {
+		t.Fatal(err)
+	}
+	key := candidate{path: path}
+	s1, s2 := testSystem(t), testSystem(t)
+	// Core Text may resolve a single-face file using a different name.
+	a := s1.openNamedFont(path, "SystemFontAlias")
+	b := s2.openCandidates([]candidate{key})
+	if a == nil || b == nil || a.font != b.font {
+		t.Fatal("named and indexed lookups did not share the parsed face")
+	}
+	if s2.openNamedFont(path, "SystemFontAlias") != b || len(s2.sources) != 1 {
+		t.Fatal("reopening the named font retained another reference")
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2.regular[0] = b
+	img := image.NewRGBA(image.Rect(0, 0, 120, 40))
+	s2.Draw(img, img.Rect, "Still open", 0, 0, 16, color.RGBA{A: 255}, false)
+	if s2.glyphBytes == 0 {
+		t.Fatal("closing the first System broke glyph rasterization in the second")
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sharedFontMu.Lock()
+	defer sharedFontMu.Unlock()
+	if sharedFontCache[key] != nil {
+		t.Fatal("closing the last System kept the font cached")
+	}
+}
+
+func TestNamedFontSelectsCollectionFace(t *testing.T) {
+	// A TTC stores table offsets relative to the collection rather than each face.
+	ttc := append([]byte("ttcf\x00\x01\x00\x00\x00\x00\x00\x02"), make([]byte, 8)...)
+	for i, ttf := range [][]byte{goregular.TTF, gobold.TTF} {
+		base := len(ttc)
+		binary.BigEndian.PutUint32(ttc[12+4*i:], uint32(base))
+		ttc = append(ttc, ttf...)
+		for j := range int(binary.BigEndian.Uint16(ttf[4:])) {
+			at := base + 12 + 16*j + 8
+			binary.BigEndian.PutUint32(ttc[at:], binary.BigEndian.Uint32(ttc[at:])+uint32(base))
+		}
+	}
+	path := filepath.Join(t.TempDir(), "faces.ttc")
+	if err := os.WriteFile(path, ttc, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s1, s2 := testSystem(t), testSystem(t)
+	regular := s1.openCandidates([]candidate{{path: path, index: 0}})
+	bold := s1.openCandidates([]candidate{{path: path, index: 1}})
+	if regular == nil || bold == nil {
+		t.Fatal("could not load TTC fixtures")
+	}
+	for _, want := range []*source{regular, bold} {
+		name, err := want.font.Name(&s1.buffer, sfnt.NameIDPostScript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s2.openNamedFont(path, name); got == nil || got.font != want.font {
+			t.Fatalf("lookup for %q did not return cached face %d", name, want.index)
+		}
+	}
+	if s2.openNamedFont(path, "MissingFace") != nil {
+		t.Fatal("a collection lookup accepted a missing face")
 	}
 }

@@ -1122,9 +1122,10 @@ type candidate struct {
 }
 
 type sharedFont struct {
-	font *sfnt.Font
-	file io.Closer
-	refs int
+	font       *sfnt.Font
+	file       io.Closer
+	refs       int
+	singleFace bool
 }
 
 type sharedFontRef struct {
@@ -1135,6 +1136,37 @@ type sharedFontRef struct {
 
 var sharedFontMu sync.Mutex
 var sharedFontCache = make(map[candidate]*sharedFont)
+
+// retainFontLocked gives this System at most one reference to a cached face.
+func (s *System) retainFontLocked(key candidate, font *sharedFont) *source {
+	for _, src := range s.sources {
+		if src.name == key.path && src.index == key.index {
+			return src
+		}
+	}
+	font.refs++
+	src := &source{font: font.font, file: &sharedFontRef{key: key, sf: font}, name: key.path, index: key.index}
+	s.sources = append(s.sources, src)
+	return src
+}
+
+// shareFont registers a newly parsed face or discards it if another System
+// opened the same face while we were parsing it.
+func (s *System) shareFont(key candidate, parsed *sfnt.Font, file io.Closer, singleFace bool) *source {
+	sharedFontMu.Lock()
+	cached := sharedFontCache[key]
+	if cached == nil {
+		cached = &sharedFont{font: parsed, file: file, singleFace: singleFace}
+		sharedFontCache[key] = cached
+		file = nil
+	}
+	src := s.retainFontLocked(key, cached)
+	sharedFontMu.Unlock()
+	if file != nil {
+		file.Close()
+	}
+	return src
+}
 
 func (r *sharedFontRef) Close() error {
 	sharedFontMu.Lock()
@@ -1186,12 +1218,9 @@ func (s *System) openCandidates(candidates []candidate) *source {
 			}
 		}
 		sharedFontMu.Lock()
-		sf := sharedFontCache[c]
-		if sf != nil {
-			sf.refs++
+		if cached := sharedFontCache[c]; cached != nil {
+			src := s.retainFontLocked(c, cached)
 			sharedFontMu.Unlock()
-			src := &source{font: sf.font, file: &sharedFontRef{key: c, sf: sf}, name: c.path, index: c.index}
-			s.sources = append(s.sources, src)
 			return src
 		}
 		sharedFontMu.Unlock()
@@ -1211,22 +1240,7 @@ func (s *System) openCandidates(candidates []candidate) *source {
 			continue
 		}
 
-		sharedFontMu.Lock()
-		if existing := sharedFontCache[c]; existing != nil {
-			existing.refs++
-			sharedFontMu.Unlock()
-			f.Close()
-			src := &source{font: existing.font, file: &sharedFontRef{key: c, sf: existing}, name: c.path, index: c.index}
-			s.sources = append(s.sources, src)
-			return src
-		}
-		sf = &sharedFont{font: parsed, file: f, refs: 1}
-		sharedFontCache[c] = sf
-		sharedFontMu.Unlock()
-
-		src := &source{font: parsed, file: &sharedFontRef{key: c, sf: sf}, name: c.path, index: c.index}
-		s.sources = append(s.sources, src)
-		return src
+		return s.shareFont(c, parsed, f, collection.NumFonts() == 1)
 	}
 	return nil
 }
