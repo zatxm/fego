@@ -211,7 +211,8 @@ public final class FegoActivity extends Activity {
 
   public static final class Surface extends View {
     static volatile WeakReference<Surface> current = new WeakReference<>(null);
-    static final int TILE = 256;
+    // Match bridge_android.c. A flat tile retains only its color.
+    static final int TILE = 64;
     final FegoActivity app;
     final Paint paint = new Paint();
     final Paint solidPaint = new Paint();
@@ -255,12 +256,14 @@ public final class FegoActivity extends Activity {
       int columns = (w + TILE - 1) / TILE;
       visibleTiles = columns * ((h + TILE - 1) / TILE);
       if (columns != cols) releaseTiles();
-      dropLayer();
+      else dropLayer();
       cols = columns;
       reset = true;
     }
 
     void releaseTiles() {
+      removeCallbacks(settle);
+      for (Bitmap tile : tiles) free(tile);
       tiles = new Bitmap[0];
       colors = new int[0];
       dropLayer();
@@ -315,7 +318,7 @@ public final class FegoActivity extends Activity {
     }
 
     static void free(Bitmap b) {
-      if (Build.VERSION.SDK_INT >= 26) b.recycle();
+      if (b != null && Build.VERSION.SDK_INT >= 26) b.recycle();
     }
 
     // Layer tiles use layer coordinates: screen y minus layerOffset.
@@ -423,6 +426,7 @@ public final class FegoActivity extends Activity {
               && left == x0 && top == y0 && right == Math.min(x0 + TILE, getWidth())
               && bottom == Math.min(y0 + TILE, getHeight())) {
             // A covered screen tile showing one color needs no bitmap.
+            free(tiles[i]);
             tiles[i] = null;
             colors[i] = solid;
             continue;
@@ -491,6 +495,7 @@ public final class FegoActivity extends Activity {
       boolean wholeTile = x == 0 && y == 0 && w == width && h == height;
       boolean matchingSolid = tile == null && (colors[i] == 0 || colors[i] == color);
       if (color != 0 && (wholeTile || matchingSolid)) {
+        free(tile);
         tiles[i] = null;
         colors[i] = color;
         return null;
@@ -498,6 +503,7 @@ public final class FegoActivity extends Activity {
       // Reuse tiles across keyboard and inset animations. Expand only the
       // affected edge or a newly visible row.
       if (tile == null || tile.getWidth() < width || tile.getHeight() < height) {
+        free(tile);
         tile = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         tile.setDensity(Bitmap.DENSITY_NONE);
         if (colors[i] != 0) tile.eraseColor(colors[i]);

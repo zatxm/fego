@@ -245,6 +245,33 @@ func TestLayoutCacheReusesOldestStorageWithinBudget(t *testing.T) {
 		}
 	}
 }
+func TestGlyphEvictionAcrossQueueWrap(t *testing.T) {
+	s := testSystem(t)
+	s.glyphHead = maxGlyphs - 1
+	a := glyphKey{s.latin(0), fontSize(14), 'A'}
+	b, c := a, a
+	b.r, c.r = 'B', 'C'
+	first := s.glyph(a)
+	s.glyph(b)
+	third := s.glyph(c)
+	if !s.evictOneGlyph(a) || s.glyphs[b] != nil || s.asciiGlyphs['B'] != nil {
+		t.Fatal("eviction did not skip the glyph being rasterized")
+	}
+	if s.glyph(a) != first || !s.evictOneGlyph(c) || s.glyphs[a] != nil {
+		t.Fatal("skipped glyph was lost or left out of FIFO order")
+	}
+	if s.evictOneGlyph(c) || s.glyph(c) != third || len(s.glyphs) != 1 {
+		t.Fatal("evicted the last protected glyph")
+	}
+	s.Measure("中文", 14, false)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s.glyphOrder != (keyOrder[glyphKey]{}) || s.coverageOrder != (keyOrder[coverageKey]{}) {
+		t.Fatal("closed text system retained queue pages")
+	}
+}
+
 func TestASCIIGlyphCacheInvalidates(t *testing.T) {
 	s := testSystem(t)
 	key := glyphKey{s.latin(0), fontSize(14), 'A'}

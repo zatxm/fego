@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/draw"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -331,6 +332,26 @@ func TestAccessibleSelectionAfterTableSort(t *testing.T) {
 			t.Fatalf("selected %d, callback %d, scroll %v for row %d", rows.Selected(), called, rows.scroll, row)
 		}
 		checkScrollPixels(t, h)
+	}
+}
+
+func TestLargeRepaintBandStorage(t *testing.T) {
+	for _, width := range []int{800, 1080, 1440, 1920, 3840} {
+		r := image.Rect(0, 0, width, 2160)
+		rows := paintBandRows(r)
+		limit := 192 << 10
+		switch runtime.GOOS {
+		case "linux":
+			limit = 128 << 10
+		case "android":
+			limit = regionBandBytes
+			if width <= 1440 && rows != 64 {
+				t.Fatalf("width %d: %d rows splits Android tiles", width, rows)
+			}
+		}
+		if rows < 1 || rows*width*4 > limit {
+			t.Fatalf("width %d: %d rows outside the %d byte band budget", width, rows, limit)
+		}
 	}
 }
 

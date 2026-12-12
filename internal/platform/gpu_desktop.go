@@ -78,8 +78,8 @@ type glPresenter struct {
 	unpackLength int32
 	size         image.Point
 	texture      uint32
-	// Scrolling copies through scratch: framebuffers[0] reads or draws the
-	// frame texture, framebuffers[1] the scratch texture of scratchSize.
+	rows         textureRows
+	// Framebuffer 0 holds the frame, 1 is scratch for conventional copies.
 	framebuffers [2]uint32
 	scratch      uint32
 	scratchSize  image.Point
@@ -191,6 +191,11 @@ func (p *glPresenter) shader(source string) error {
 		g.deleteProgram(program)
 		return errors.New(glString(&log[0]))
 	}
+	// Custom shaders can sample any position in the original frame.
+	if !p.linearizeRows() {
+		g.deleteProgram(program)
+		return ErrGPUInactive
+	}
 	g.useProgram(program)
 	g.uniform1i(g.uniformLocation(program, "frameTexture"), 0)
 	p.custom = source != FrameFragmentDefault
@@ -241,6 +246,7 @@ func (s *gpuState) trimScratch(now time.Time) {
 
 func (p *glPresenter) resize(size image.Point, pixels unsafe.Pointer) {
 	g := &p.gl
+	p.rows = textureRows{}
 	// Trim a scroll texture that is more than twice the new window area.
 	// Small resizes continue to reuse it.
 	if int64(p.scratchSize.X)*int64(p.scratchSize.Y) > 2*int64(size.X)*int64(size.Y) {
@@ -256,15 +262,15 @@ func (p *glPresenter) present(img *image.RGBA, damage []image.Rectangle) bool {
 		return false
 	}
 	size := img.Rect.Size()
-	p.setUnpackLength(int32(img.Stride / 4))
 	if size != p.size {
+		p.setUnpackLength(int32(img.Stride / 4))
 		p.resize(size, unsafe.Pointer(unsafe.SliceData(img.Pix)))
 	} else {
 		for _, r := range damage {
 			r = r.Intersect(img.Rect)
 			if !r.Empty() {
 				offset := img.PixOffset(r.Min.X, r.Min.Y)
-				p.upload(r.Sub(img.Rect.Min), &img.Pix[offset])
+				p.uploadPixels(r.Sub(img.Rect.Min), img.Pix[offset:], img.Stride)
 			}
 		}
 	}
@@ -339,13 +345,20 @@ func (p *glPresenter) uploadRegion(img *image.RGBA) {
 		return
 	}
 	p.damage = append(p.damage, r)
-	length := int32(0)
-	if img.Stride != 4*r.Dx() {
-		length = int32(img.Stride / 4)
-	}
-	p.setUnpackLength(length)
-	p.upload(r, &img.Pix[img.PixOffset(r.Min.X, r.Min.Y)])
+	p.uploadPixels(r, img.Pix[img.PixOffset(r.Min.X, r.Min.Y):], img.Stride)
 	runtime.KeepAlive(img)
+}
+
+func (p *glPresenter) uploadPixels(r image.Rectangle, pixels []byte, stride int) {
+	p.rows.parts(r, func(part image.Rectangle, dy int) {
+		length := int32(0)
+		if stride != 4*part.Dx() {
+			length = int32(stride / 4)
+		}
+		p.setUnpackLength(length)
+		off := (part.Min.Y-r.Min.Y)*stride + (part.Min.X-r.Min.X)*4
+		p.upload(part.Add(image.Pt(0, dy)), &pixels[off])
+	})
 }
 
 func (p *glPresenter) upload(r image.Rectangle, pixels *byte) {
@@ -376,9 +389,7 @@ func (p *glPresenter) blit(src, dst image.Rectangle) {
 	purego.SyscallN(p.gl.blitFramebuffer, p.blitArgs[:]...)
 }
 
-// scroll moves retained frame pixels within r by delta on the GPU. A blit
-// between overlapping areas of one texture is undefined, so it goes through
-// a scratch texture.
+// scroll moves retained frame pixels within r by delta on the GPU.
 func (s *gpuState) scroll(r image.Rectangle, delta image.Point) bool {
 	p := s.renderer
 	if p == nil || p.copyFailed || p.gl.blitFramebuffer == 0 || delta.X != 0 || delta.Y == 0 || !r.In(image.Rectangle{Max: p.size}) {
@@ -388,7 +399,60 @@ func (s *gpuState) scroll(r image.Rectangle, delta image.Point) bool {
 	if dst.Empty() || !p.ctx.MakeCurrent() {
 		return false
 	}
-	src := dst.Sub(delta)
+	if p.rows.offset != 0 && r != p.rows.rect && !p.linearizeRows() {
+		return false
+	}
+	// Only copy the exposed edge when it is disjoint from its destination.
+	// Small controls and large jumps use the normal scratch path.
+	if !p.custom && p.framebuffers[0] != 0 && r.Dx()*r.Dy() >= 256*256 && dst.Dy()*2 >= r.Dy() {
+		if !p.rotateRows(r, dst, delta.Y) {
+			return false
+		}
+	} else if !p.linearizeRows() || !p.copyThroughScratch(dst.Sub(delta), dst, r) {
+		return false
+	}
+	p.damage = append(p.damage, dst)
+	return true
+}
+
+func (p *glPresenter) rotateRows(r, dst image.Rectangle, dy int) bool {
+	next := textureRows{rect: r, offset: (p.rows.offset - dy + r.Dy()) % r.Dy()}
+	edge := r
+	if dy > 0 {
+		edge.Max.Y = dst.Min.Y
+	} else {
+		edge.Min.Y = dst.Max.Y
+	}
+	// Preserve the old edge until the caller paints it. A wrapped edge may
+	// cross the end of the texture in either the old or the new mapping.
+	p.bindFramebuffer(0x8d40, p.framebuffers[0])
+	p.rows.parts(edge, func(piece image.Rectangle, from int) {
+		next.parts(piece, func(part image.Rectangle, to int) {
+			p.blit(part.Add(image.Pt(0, from)), part.Add(image.Pt(0, to)))
+		})
+	})
+	p.bindFramebuffer(0x8ca9, 0)
+	if p.gl.getError() != 0 {
+		p.copyFailed = true
+		return false
+	}
+	p.rows = next
+	return true
+}
+
+func (p *glPresenter) linearizeRows() bool {
+	if p.rows.offset == 0 {
+		return true
+	}
+	r := p.rows.rect
+	if !p.copyThroughScratch(r, r, r) {
+		return false
+	}
+	p.rows = textureRows{}
+	return true
+}
+
+func (p *glPresenter) copyThroughScratch(src, dst, r image.Rectangle) bool {
 	g := &p.gl
 	const read, draw, color, texture2D = 0x8ca8, 0x8ca9, 0x8ce0, 0x0de1
 	if p.framebuffers[0] == 0 {
@@ -427,33 +491,39 @@ func (s *gpuState) scroll(r image.Rectangle, delta image.Point) bool {
 			return false
 		}
 	}
-	if whole && p.scratchSize == p.size {
+	swap := whole && p.scratchSize == p.size
+	target := image.Rectangle{Max: src.Size()}
+	if swap {
+		target = dst
+	}
+	p.rows.parts(src, func(part image.Rectangle, dy int) {
+		p.blit(part.Add(image.Pt(0, dy)), part.Add(target.Min.Sub(src.Min)))
+	})
+	if swap {
 		// A full-window scroll can make the destination the next frame
 		// texture. Preserve the exposed edge for callers that repaint later.
-		p.blit(src, dst)
-		edge := r
-		if delta.Y > 0 {
-			edge.Max.Y = dst.Min.Y
-		} else {
-			edge.Min.Y = dst.Max.Y
+		if dst != r {
+			edge := r
+			if dst.Min.Y > r.Min.Y {
+				edge.Max.Y = dst.Min.Y
+			} else {
+				edge.Min.Y = dst.Max.Y
+			}
+			p.blit(edge, edge)
 		}
-		p.blit(edge, edge)
 		p.texture, p.scratch = p.scratch, p.texture
 		p.framebuffers[0], p.framebuffers[1] = scratch, frame
 		g.bindTexture(texture2D, p.texture)
 	} else {
-		scratchRect := image.Rectangle{Max: src.Size()}
-		p.blit(src, scratchRect)
 		p.bindFramebuffer(read, scratch)
 		p.bindFramebuffer(draw, frame)
-		p.blit(scratchRect, dst)
+		p.blit(target, dst)
 	}
 	p.bindFramebuffer(0x8d40, 0)
 	if g.getError() != 0 {
 		p.copyFailed = true
 		return false
 	}
-	p.damage = append(p.damage, dst)
 	p.scratchUsed = time.Now()
 	return true
 }

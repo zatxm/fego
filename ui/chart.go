@@ -26,6 +26,7 @@ type Chart struct {
 	areaPaths                   []Path
 	low, high                   float64
 	count                       int
+	tickLabels                  [6]string
 	hasData                     bool
 	// Reduced shapes are reused by every paint band until data or plot changes.
 	version    uint64
@@ -269,6 +270,13 @@ func (c *Chart) SetSeries(series ...Series) *Chart {
 		clear(c.areaPaths[min(len(series), len(c.areaPaths)):])
 		clear(c.barRects[min(len(series), len(c.barRects)):])
 	}
+	if c.count != oldCount {
+		ticks := min(len(c.tickLabels), c.count)
+		clear(c.tickLabels[ticks:])
+		for i := range ticks {
+			c.tickLabels[i] = strconv.Itoa((c.count - 1) * i / max(1, ticks-1))
+		}
+	}
 	if c.selectedIndex >= c.count {
 		c.selectedIndex = -1
 	}
@@ -345,14 +353,14 @@ func (c *Chart) paintChart(p *Painter) {
 		y := plot.Y + plot.H*float32(i)/4
 		p.Rect(Rect{plot.X, y, plot.W, 1}, grid)
 	}
-	ticks := min(6, c.count)
+	ticks := min(len(c.tickLabels), c.count)
 	for i := range ticks {
 		index := (c.count - 1) * i / max(1, ticks-1)
 		x := c.x(index, plot)
 		if c.bars {
 			x = plot.X + plot.W*(float32(index)+.5)/float32(c.count)
 		}
-		label := strconv.Itoa(index)
+		label := c.tickLabels[i]
 		tw, _ := p.Measure(label, 12, false)
 		p.Label(label, x-tw/2, plot.Y+plot.H+10, 12, p.theme.Muted, false)
 	}

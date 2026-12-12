@@ -15,7 +15,46 @@ import (
 	"time"
 
 	"github.com/ebitengine/purego"
+	"golang.org/x/sys/unix"
 )
+
+func TestWaylandPoller(t *testing.T) {
+	var fds [2]unix.PollFd
+	for i := range fds {
+		fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		fds[i] = unix.PollFd{Fd: int32(fd), Events: unix.POLLIN}
+	}
+	p := newWaylandPoller(fds)
+	if p == nil {
+		t.Skip("runtime cannot poll epoll descriptors")
+	}
+	defer p.file.Close()
+	check := func(timeout, count int, first, second int16) {
+		t.Helper()
+		n, err := p.wait(fds[:], timeout)
+		if err != nil || n != count || fds[0].Revents != first || fds[1].Revents != second {
+			t.Fatalf("wait(%d) returned %d, %v, events %+v", timeout, n, err, fds)
+		}
+	}
+	check(1, 0, 0, 0)
+	// A stale deadline must not swallow an immediate wake or display event.
+	display := &waylandBackend{wakeFD: int(fds[0].Fd)}
+	wake := &waylandBackend{wakeFD: int(fds[1].Fd)}
+	display.Wake()
+	wake.Wake()
+	check(-1, 2, unix.POLLIN, unix.POLLIN)
+	display.drainWake()
+	check(1000, 1, 0, unix.POLLIN)
+	wake.drainWake()
+	check(1, 0, 0, 0)
+	timer := time.AfterFunc(time.Millisecond, display.Wake)
+	defer timer.Stop()
+	check(1000, 1, unix.POLLIN, 0)
+}
 
 func TestWaylandFractionalPixels(t *testing.T) {
 	for _, tc := range []struct{ size, scale, want int }{{1920, 160, 2560}, {1200, 160, 1600}, {100, 150, 125}, {13, 180, 20}, {16, 240, 32}} {
@@ -314,7 +353,7 @@ func TestWaylandEGL(t *testing.T) {
 	defer b.release()
 	frames := 0
 	var w *waylandWindow
-	win, err := b.Open(Options{Title: "Fego EGL smoke", Width: 180, Height: 120}, func(ev Event) {
+	win, err := b.Open(Options{Title: "Fego EGL smoke", Width: 360, Height: 300}, func(ev Event) {
 		if ev.Kind != Resize {
 			return
 		}
@@ -364,6 +403,7 @@ func TestWaylandEGL(t *testing.T) {
 					t.Errorf("EGL back buffer alpha is not rounded: corner %v, center %v", corner, center)
 				}
 			}
+			checkEGLScrollPixels(t, &w.graphics)
 			if !w.SetGPUEnabled(false) || w.GPUActive() {
 				t.Error("could not switch to CPU presentation")
 			}
@@ -389,6 +429,60 @@ func TestWaylandEGL(t *testing.T) {
 		}
 	}
 	t.Fatal("Wayland EGL frame did not reach the compositor")
+}
+
+func checkEGLScrollPixels(t *testing.T, gpu *gpuState) {
+	t.Helper()
+	p := gpu.renderer
+	want := image.NewRGBA(image.Rectangle{Max: p.size})
+	for y := range p.size.Y {
+		for x := range p.size.X {
+			want.SetRGBA(x, y, color.RGBA{uint8(x), uint8(y), uint8(x * y), 255})
+		}
+	}
+	p.uploadRegion(want)
+	var read func(int32, int32, int32, int32, uint32, uint32, *byte)
+	purego.RegisterFunc(&read, p.ctx.Proc("glReadPixels"))
+	got := make([]byte, len(want.Pix))
+	check := func(step int) {
+		p.fullDamage = true
+		if !p.drawFrame() {
+			t.Fatalf("scroll step %d failed to draw", step)
+		}
+		p.bindFramebuffer(0x8ca8, 0)
+		read(0, 0, int32(p.size.X), int32(p.size.Y), 0x1908, 0x1401, &got[0])
+		for y := range p.size.Y {
+			i, j := y*want.Stride, (p.size.Y-1-y)*want.Stride
+			if !bytes.Equal(got[j:j+want.Stride], want.Pix[i:i+want.Stride]) {
+				t.Fatalf("scroll step %d differs from CPU at row %d", step, y)
+			}
+		}
+	}
+	r := image.Rect(9, 11, 341, 279)
+	for i, dy := range []int{-8, -128, -128, -9, 27, 130, -130, 12, -17, 220, -15} {
+		if i == 7 {
+			if p.scratch != 0 {
+				t.Fatal("steady scrolling allocated a scratch texture")
+			}
+			r = want.Rect
+		}
+		delta := image.Pt(0, dy)
+		if !gpu.scroll(r, delta) {
+			t.Fatalf("scroll step %d rejected", i)
+		}
+		dst := r.Intersect(r.Add(delta))
+		draw.Draw(want, dst, want, dst.Min.Sub(delta), draw.Src)
+		check(i)
+		// A strided upload across both the viewport and its wrap point.
+		patch := image.Rect(5, 7, 31, 284)
+		draw.Draw(want, patch, image.NewUniform(color.RGBA{uint8(i), 45, 78, 255}), image.Point{}, draw.Src)
+		p.uploadRegion(want.SubImage(patch).(*image.RGBA))
+		check(i)
+	}
+	if err := p.shader(FrameFragmentDefault + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	check(11)
 }
 
 func TestWaylandIdleReleaseDeadline(t *testing.T) {

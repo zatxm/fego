@@ -98,7 +98,7 @@ func loadGL(ctx glContext) (glAPI, error) {
 	if g.textureSubImage == 0 {
 		return glAPI{}, fmt.Errorf("OpenGL entry point glTexSubImage2D unavailable")
 	}
-	// Only X11 uses retained-texture scrolling. Other backends repaint on scroll.
+	// Linux EGL uses retained-texture scrolling. Other backends repaint on scroll.
 	if runtime.GOOS != "linux" {
 		return g, nil
 	}

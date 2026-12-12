@@ -668,25 +668,6 @@ func (w *xWindow) restore(r image.Rectangle) {
 	w.restScratch, w.unrestored = w.unrestored[:0], left
 }
 
-// subtractRect appends the parts of a outside b, as at most four rects.
-func subtractRect(dst []image.Rectangle, a, b image.Rectangle) []image.Rectangle {
-	i := a.Intersect(b)
-	if i.Empty() {
-		return append(dst, a)
-	}
-	for _, r := range [...]image.Rectangle{
-		image.Rect(a.Min.X, a.Min.Y, a.Max.X, i.Min.Y),
-		image.Rect(a.Min.X, i.Max.Y, a.Max.X, a.Max.Y),
-		image.Rect(a.Min.X, i.Min.Y, i.Min.X, i.Max.Y),
-		image.Rect(i.Max.X, i.Min.Y, a.Max.X, i.Max.Y),
-	} {
-		if !r.Empty() {
-			dst = append(dst, r)
-		}
-	}
-	return dst
-}
-
 func (b *xBackend) Wake() {
 	b.woken.Store(true)
 	if !b.waiting.Load() {

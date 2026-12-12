@@ -384,7 +384,14 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 	if c.A == 0 || rad <= 0 {
 		return
 	}
+	dx, dy := x2-x1, y2-y1
+	length := float32(dx*dx) + float32(dy*dy)
+	// Pixel centers are half a pixel inside the bounds. Leave .01 for
+	// rounding, but keep the full padding when float32 loses that precision.
 	padding := min(width, rad)
+	if length < 1<<32 && width < 1<<16 {
+		padding = min(width, rad-.49)
+	}
 	if p.outsideRows(min(y1, y2)-padding, max(y1, y2)+padding) || p.outsideCols(min(x1, x2)-padding, max(x1, x2)+padding) {
 		return
 	}
@@ -394,8 +401,6 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 		return
 	}
 	p.solid = image.Rectangle{}
-	dx, dy := x2-x1, y2-y1
-	length := float32(dx*dx) + float32(dy*dy)
 	inner := max(0, rad-1)
 	inner2, outer2 := float32(inner*inner), float32(rad*rad)
 	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
@@ -538,6 +543,56 @@ func (p *Painter) drawLabel(s string, x, y, size float32, c Color, bold, italic 
 func (p *Painter) Measure(s string, size float32, bold bool) (float32, float32) {
 	return p.text.Measure(s, size, bold)
 }
+
+func opaquePixels(pixels []byte, stride, left, right, top, bottom int) bool {
+	const alpha = 0xff000000ff000000
+	for y := top; y < bottom; y++ {
+		row := pixels[y*stride+4*left : y*stride+4*right]
+		for len(row) >= 8 {
+			if binary.LittleEndian.Uint64(row)&alpha != alpha {
+				return false
+			}
+			row = row[8:]
+		}
+		if len(row) != 0 && row[3] != 255 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Painter) opaqueImage(pixels []byte, stride int, dst, clip image.Rectangle, sw, sh int) {
+	dw, dh := dst.Dx(), dst.Dy()
+	start := (clip.Min.X - dst.Min.X) * sw
+	step, remainder := 4*(sw/dw), sw%dw
+	previousY := -1
+	var previous []byte
+	for y := clip.Min.Y; y < clip.Max.Y; y++ {
+		sy := (y - dst.Min.Y) * sh / dh
+		row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
+		if sy == previousY {
+			copy(row, previous)
+			continue
+		}
+		source := pixels[sy*stride:]
+		off, rem := 4*(start/dw), start%dw
+		if sw == dw {
+			copy(row, source[off:])
+		} else {
+			for i := 0; i+3 < len(row); i += 4 {
+				binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[off:off+4]))
+				off += step
+				rem += remainder
+				if rem >= dw {
+					rem -= dw
+					off += 4
+				}
+			}
+		}
+		previousY, previous = sy, row
+	}
+}
+
 func (p *Painter) Image(img image.Image, r Rect) {
 	if img == nil {
 		return
@@ -560,106 +615,53 @@ func (p *Painter) Image(img image.Image, r Rect) {
 	initSX, initRem := src.Min.X+startX/dw, startX%dw
 	stepX, modX := sw/dw, sw%dw
 	switch img := img.(type) {
-	case *image.RGBA:
-		opaque := img.Opaque()
-		previousY := src.Min.Y - 1
-		var previous []byte
-		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
-			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
-			if opaque && sy == previousY {
-				copy(row, previous)
-				continue
-			}
-			source := img.Pix[(sy-src.Min.Y)*img.Stride:]
-			sx, rem := initSX, initRem
-			if opaque {
-				if sw == dw {
-					copy(row, source[4*(sx-src.Min.X):])
-				} else {
-					srcOff := 4 * (sx - src.Min.X)
-					for i := 0; i+3 < len(row); i += 4 {
-						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[srcOff:srcOff+4]))
-						srcOff += 4 * stepX
-						rem += modX
-						if rem >= dw {
-							rem -= dw
-							srcOff += 4
-						}
-					}
-				}
-				previousY = sy
-				previous = row
-			} else {
-				srcOff := 4 * (sx - src.Min.X)
-				for i := 0; i+3 < len(row); i += 4 {
-					s := source[srcOff : srcOff+4 : srcOff+4]
-					a := s[3]
-					if a == 255 {
-						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(s))
-					} else if a != 0 {
-						cr := uint32(uint8(uint32(s[0]) * 0xffff / uint32(a) >> 8))
-						cg := uint32(uint8(uint32(s[1]) * 0xffff / uint32(a) >> 8))
-						cb := uint32(uint8(uint32(s[2]) * 0xffff / uint32(a) >> 8))
-						ink := cr | cg<<8 | cb<<16 | 0xff000000
-						blendPacked(row[i:i+4], spreadRGBA(ink), uint64(a))
-					}
-					srcOff += 4 * stepX
-					rem += modX
-					if rem >= dw {
-						rem -= dw
-						srcOff += 4
-					}
-				}
-			}
+	case *image.RGBA, *image.NRGBA:
+		var pixels []byte
+		var stride int
+		rgba, premultiplied := img.(*image.RGBA)
+		if premultiplied {
+			pixels, stride = rgba.Pix, rgba.Stride
+		} else {
+			nrgba := img.(*image.NRGBA)
+			pixels, stride = nrgba.Pix, nrgba.Stride
 		}
-		return
-	case *image.NRGBA:
-		opaque := img.Opaque()
-		previousY := src.Min.Y - 1
-		var previous []byte
+		// A native upload band only samples part of the source. Check opacity
+		// there, so a small repaint doesn't rescan an entire photo or video.
+		left := initSX - src.Min.X
+		right := (clip.Max.X-1-dst.Min.X)*sw/dw + 1
+		top := (clip.Min.Y - dst.Min.Y) * sh / dh
+		bottom := (clip.Max.Y-1-dst.Min.Y)*sh/dh + 1
+		// For thumbnails, checking alpha at each sampled pixel costs less
+		// than scanning all the rows and columns skipped by downsampling.
+		if sw <= 2*dw && sh <= 2*dh && opaquePixels(pixels, stride, left, right, top, bottom) {
+			p.opaqueImage(pixels, stride, dst, clip, sw, sh)
+			return
+		}
 		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			sy := (y - dst.Min.Y) * sh / dh
 			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
-			if opaque && sy == previousY {
-				copy(row, previous)
-				continue
-			}
-			source := img.Pix[(sy-src.Min.Y)*img.Stride:]
-			sx, rem := initSX, initRem
-			srcOff := 4 * (sx - src.Min.X)
-			if opaque {
-				if sw == dw {
-					copy(row, source[srcOff:])
-				} else {
-					for i := 0; i+3 < len(row); i += 4 {
-						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[srcOff:srcOff+4]))
-						srcOff += 4 * stepX
-						rem += modX
-						if rem >= dw {
-							rem -= dw
-							srcOff += 4
-						}
+			source := pixels[sy*stride:]
+			srcOff, rem := 4*left, initRem
+			for i := 0; i+3 < len(row); i += 4 {
+				s := source[srcOff : srcOff+4 : srcOff+4]
+				a := s[3]
+				if a == 255 {
+					binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(s))
+				} else if a != 0 {
+					cr, cg, cb := s[0], s[1], s[2]
+					if premultiplied {
+						cr = uint8(uint32(cr) * 0xffff / uint32(a) >> 8)
+						cg = uint8(uint32(cg) * 0xffff / uint32(a) >> 8)
+						cb = uint8(uint32(cb) * 0xffff / uint32(a) >> 8)
 					}
+					ink := uint32(cr) | uint32(cg)<<8 | uint32(cb)<<16 | 0xff000000
+					blendPacked(row[i:i+4], spreadRGBA(ink), uint64(a))
 				}
-				previousY = sy
-				previous = row
-			} else {
-				for i := 0; i+3 < len(row); i += 4 {
-					s := source[srcOff : srcOff+4 : srcOff+4]
-					a := s[3]
-					if a == 255 {
-						binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(s))
-					} else if a != 0 {
-						ink := uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | 0xff000000
-						blendPacked(row[i:i+4], spreadRGBA(ink), uint64(a))
-					}
-					srcOff += 4 * stepX
-					rem += modX
-					if rem >= dw {
-						rem -= dw
-						srcOff += 4
-					}
+				srcOff += 4 * stepX
+				rem += modX
+				if rem >= dw {
+					rem -= dw
+					srcOff += 4
 				}
 			}
 		}
@@ -1272,9 +1274,9 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 	// Rows rasterize in their anchor's frame, shifted by whole device pixels.
 	anchor, offset := e.rowFrame(e.scroll, v.scale)
 	dst, shift := p.dst, image.Pt(0, offset)
-	rows := *dst
-	rows.Rect = rows.Rect.Add(shift)
-	p.dst, p.clip = &rows, p.clip.Add(shift)
+	v.rowSurface = *dst
+	v.rowSurface.Rect = dst.Rect.Add(shift)
+	p.dst, p.clip = &v.rowSurface, p.clip.Add(shift)
 	if !p.solid.Empty() {
 		p.solid = p.solid.Add(shift)
 	}
@@ -1349,7 +1351,9 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 				if col < len(e.rows[index]) {
 					saved := p.clip
 					p.clip = p.clip.Intersect(Rect{x, y, width, rowH}.pixels(v.scale))
-					p.Label(e.rows[index][col], x+14, ty, font, fg, false)
+					if !p.clip.Empty() {
+						p.Label(e.rows[index][col], x+14, ty, font, fg, false)
+					}
 					p.clip = saved
 				}
 				x += width
@@ -1358,6 +1362,7 @@ func (v *view) paintRows(p *Painter, e *Element, fg Color) {
 		p.clip = bodyClip
 	}
 	p.dst, p.clip = dst, originalClip
+	v.rowSurface = image.RGBA{}
 	if !p.solid.Empty() {
 		p.solid = p.solid.Sub(shift)
 	}

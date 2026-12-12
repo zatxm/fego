@@ -65,6 +65,20 @@ type coverageKey struct {
 	bold bool
 }
 
+// Small windows use only a few dozen glyphs. Grow the two FIFO queues a
+// page at a time without copying keys or preallocating all 4096 slots.
+const orderPageSize = 128
+
+type keyOrder[K any] [maxGlyphs / orderPageSize]*[orderPageSize]K
+
+func (order *keyOrder[K]) slot(index int) *K {
+	page := &order[index/orderPageSize]
+	if *page == nil {
+		*page = new([orderPageSize]K)
+	}
+	return &(*page)[index%orderPageSize]
+}
+
 type layoutKey struct {
 	text string
 	size fixed.Int26_6
@@ -104,14 +118,14 @@ type System struct {
 	faceOrder     [maxFaces]faceKey
 	faceHead      int
 	glyphs        map[glyphKey]*glyph
-	glyphOrder    [maxGlyphs]glyphKey
+	glyphOrder    keyOrder[glyphKey]
 	glyphHead     int
 	asciiFace     faceKey
 	asciiGlyphs   [128]*glyph
 	glyphBytes    int
 	maskSlab      []byte
 	coverage      map[coverageKey]*source
-	coverageOrder [maxGlyphs]coverageKey
+	coverageOrder keyOrder[coverageKey]
 	coverageHead  int
 	asciiSources  [2][128]*source
 	kerns         [512]kernEntry
@@ -658,7 +672,7 @@ func (s *System) evictSpritesFor(needed int) {
 }
 
 func (s *System) dropSpritesForGlyph(g *glyph) {
-	if len(s.sprites) == 0 {
+	if !g.spriteSeen || len(s.sprites) == 0 {
 		return
 	}
 	kept := s.spriteOrder[:0]
@@ -703,31 +717,32 @@ func (s *System) face(key faceKey) font.Face {
 }
 
 func (s *System) evictOneGlyph(skip glyphKey) bool {
-	n := len(s.glyphs)
-	if n == 0 {
+	if len(s.glyphs) == 0 {
 		return false
 	}
-	for range maxGlyphs {
-		slot := s.glyphHead
-		k := s.glyphOrder[slot]
-		s.glyphHead = (s.glyphHead + 1) % maxGlyphs
-		if k == skip {
-			continue
+	head := s.glyphOrder.slot(s.glyphHead)
+	next := (s.glyphHead + 1) % maxGlyphs
+	if *head == skip {
+		// Keep the glyph being rasterized at the front without leaving a hole.
+		if len(s.glyphs) == 1 {
+			return false
 		}
-		if g, ok := s.glyphs[k]; ok {
-			delete(s.glyphs, k)
-			if g.mask != nil {
-				s.glyphBytes -= len(g.mask.Pix)
-			}
-			if k.r >= 0 && k.r < 128 && s.asciiFace == (faceKey{k.source, k.size}) && s.asciiGlyphs[k.r] == g {
-				s.asciiGlyphs[k.r] = nil
-			}
-			s.dropSpritesForGlyph(g)
-			s.glyphOrder[slot] = glyphKey{}
-			return true
-		}
+		second := s.glyphOrder.slot(next)
+		*head, *second = *second, *head
 	}
-	return false
+	k := *head
+	*head = glyphKey{}
+	s.glyphHead = next
+	g := s.glyphs[k]
+	delete(s.glyphs, k)
+	if g.mask != nil {
+		s.glyphBytes -= len(g.mask.Pix)
+	}
+	if k.r >= 0 && k.r < 128 && s.asciiFace == (faceKey{k.source, k.size}) && s.asciiGlyphs[k.r] == g {
+		s.asciiGlyphs[k.r] = nil
+	}
+	s.dropSpritesForGlyph(g)
+	return true
 }
 
 func (s *System) glyph(key glyphKey) *glyph {
@@ -750,29 +765,13 @@ func (s *System) glyph(key glyphKey) *glyph {
 		return g
 	}
 	if len(s.glyphs) >= maxGlyphs {
-		if !s.evictOneGlyph(glyphKey{}) {
-			clear(s.glyphs)
-			clear(s.glyphOrder[:])
-			s.glyphHead = 0
-			clear(s.asciiGlyphs[:])
-			s.glyphBytes = 0
-			clear(s.sprites)
-			s.spriteOrder = s.spriteOrder[:0]
-			s.spriteBytes = 0
-		}
+		s.evictOneGlyph(glyphKey{})
 	}
 	index, _ := key.source.font.GlyphIndex(&s.buffer, key.r)
 	advance, _ := key.source.font.GlyphAdvance(&s.buffer, index, key.size, font.HintingFull)
 	g := &glyph{index: index, advance: advance}
 	slot := (s.glyphHead + len(s.glyphs)) % maxGlyphs
-	// Find an empty slot if skip rotation left occupied entries ahead.
-	for s.glyphOrder[slot] != (glyphKey{}) {
-		if _, ok := s.glyphs[s.glyphOrder[slot]]; !ok {
-			break
-		}
-		slot = (slot + 1) % maxGlyphs
-	}
-	s.glyphOrder[slot] = key
+	*s.glyphOrder.slot(slot) = key
 	s.glyphs[key] = g
 	if ascii {
 		s.asciiGlyphs[key.r] = g
@@ -803,9 +802,14 @@ func (s *System) rasterize(key glyphKey, g *glyph) {
 			clear(s.asciiGlyphs[:])
 		}
 	}
-	const slabSize = 32 << 10
 	if n <= 4096 {
-		if cap(s.maskSlab)-len(s.maskSlab) >= 0 && len(s.maskSlab) < n {
+		if len(s.maskSlab) < n {
+			// Small labels rarely fill a large slab. Use larger batches for
+			// high-DPI glyphs to bound the unused tail of each slab.
+			slabSize := 8 << 10
+			if n > 1024 {
+				slabSize = 32 << 10
+			}
 			s.maskSlab = make([]byte, slabSize)
 		}
 		pix := s.maskSlab[:n:n]
@@ -1057,18 +1061,26 @@ func (s *System) selectSource(r rune, bold bool) *source {
 		if src := s.asciiSources[weight][r]; src != nil {
 			return src
 		}
-		src := s.selectSourceSlow(r, bold)
+		src := s.resolveSource(r, bold)
 		s.asciiSources[weight][r] = src
 		return src
 	}
-	return s.selectSourceSlow(r, bold)
-}
-
-func (s *System) selectSourceSlow(r rune, bold bool) *source {
 	key := coverageKey{r, bold}
 	if src := s.coverage[key]; src != nil {
 		return src
 	}
+	src := s.resolveSource(r, bold)
+	slot := s.coverageOrder.slot(s.coverageHead)
+	if len(s.coverage) >= maxGlyphs {
+		delete(s.coverage, *slot)
+	}
+	*slot = key
+	s.coverageHead = (s.coverageHead + 1) % maxGlyphs
+	s.coverage[key] = src
+	return src
+}
+
+func (s *System) resolveSource(r rune, bold bool) *source {
 	weight := 0
 	if bold {
 		weight = 1
@@ -1098,13 +1110,6 @@ func (s *System) selectSourceSlow(r rune, bold bool) *source {
 			}
 		}
 	}
-	if len(s.coverage) >= maxGlyphs {
-		old := s.coverageOrder[s.coverageHead]
-		delete(s.coverage, old)
-	}
-	s.coverageOrder[s.coverageHead] = key
-	s.coverageHead = (s.coverageHead + 1) % maxGlyphs
-	s.coverage[key] = src
 	return src
 }
 

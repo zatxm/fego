@@ -379,8 +379,10 @@ func (c *eglContext) drawBackBuffer(p *glPresenter) bool {
 	// Texture row zero is the top of a Fego window. Reverse the destination
 	// endpoints to copy the same pixels the default fragment shader sampled.
 	for _, r := range repair.rects[:repair.count] {
-		dst := image.Rectangle{Min: image.Pt(r.Min.X, p.size.Y-r.Min.Y), Max: image.Pt(r.Max.X, p.size.Y-r.Max.Y)}
-		p.blit(r, dst)
+		p.rows.parts(r, func(part image.Rectangle, dy int) {
+			dst := image.Rectangle{Min: image.Pt(part.Min.X, p.size.Y-part.Min.Y), Max: image.Pt(part.Max.X, p.size.Y-part.Max.Y)}
+			p.blit(part.Add(image.Pt(0, dy)), dst)
+		})
 	}
 	return p.gl.getError() == 0
 }

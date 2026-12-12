@@ -99,6 +99,22 @@ func TestLineSpanMatchesReference(t *testing.T) {
 		}
 	}
 }
+
+func TestLineClippedFromFarOutsideViewport(t *testing.T) {
+	// With a far endpoint, float32(x1 + dx) can differ from x2 by a pixel.
+	a := image.NewRGBA(image.Rect(0, 0, 30, 30))
+	b := image.NewRGBA(a.Rect)
+	p := &Painter{dst: a, clip: a.Rect, scale: 1}
+	q := *p
+	q.dst = b
+	ink := RGB(0, 0, 0)
+	p.Line(1<<25, 10.5, 10.7, 10.5, 1, ink)
+	lineReference(&q, 1<<25, 10.5, 10.7, 10.5, 1, ink)
+	if !bytes.Equal(a.Pix, b.Pix) {
+		t.Fatal("clipping omitted the antialiased end of a long line")
+	}
+}
+
 func TestImageFastPathsMatchReference(t *testing.T) {
 	r := image.Rect(3, 7, 34, 30)
 	rgba := image.NewRGBA(r)
@@ -131,10 +147,17 @@ func TestImageFastPathsMatchReference(t *testing.T) {
 		}
 		ycbcrs = append(ycbcrs, yc, yc.SubImage(image.Rect(5, 9, 29, 26)))
 	}
-	sources := append([]image.Image{rgba, opaque, nrgba, gray, alpha, rgba.SubImage(image.Rect(5, 9, 29, 26)), opaque.SubImage(image.Rect(5, 9, 29, 26)), image.NewRGBA(image.Rectangle{})}, ycbcrs...)
+	sub := image.Rect(5, 9, 29, 26)
+	photo := image.NewNRGBA(r)
+	copy(photo.Pix, opaque.Pix)
+	mixed := image.NewNRGBA(r)
+	copy(mixed.Pix, photo.Pix)
+	mixed.SetNRGBA(6, 10, color.NRGBA{70, 40, 120, 80})
+	mixed.SetNRGBA(28, 25, color.NRGBA{210, 140, 70, 190})
+	sources := append([]image.Image{rgba, opaque, nrgba, gray, alpha, rgba.SubImage(sub), opaque.SubImage(sub), photo.SubImage(sub), mixed.SubImage(sub), image.NewRGBA(image.Rectangle{})}, ycbcrs...)
 	for _, src := range sources {
 		for _, scale := range []float32{.75, 1, 2} {
-			for _, rect := range []Rect{{2.5, 4, 73, 52}, {-11, 0, 21, 12}, {7, 14, 31, 23}, {2, 3, 15, 11}} {
+			for _, rect := range []Rect{{2.5, 4, 73, 52}, {-11, 0, 21, 12}, {7, 14, 31, 23}, {2, 3, 15, 11}, {20, 20, 4, 3}} {
 				a := image.NewRGBA(image.Rect(-3, 7, 120, 96))
 				for i := range a.Pix {
 					a.Pix[i] = byte(i * 13)
@@ -157,6 +180,9 @@ func TestChartSnapshotReuseAndShrink(t *testing.T) {
 	values := make([]float64, 4096)
 	values[3] = 4
 	chart := LineChart(Series{Name: "owned", Values: values})
+	if chart.tickLabels != [6]string{"0", "819", "1638", "2457", "3276", "4095"} {
+		t.Fatalf("unexpected chart ticks %v", chart.tickLabels)
+	}
 	first := &chart.series[0].Values[0]
 	values[3] = 9
 	chart.SetSeries(Series{Name: "new", Values: values})
@@ -168,6 +194,9 @@ func TestChartSnapshotReuseAndShrink(t *testing.T) {
 		t.Fatal("chart borrowed mutable caller data")
 	}
 	chart.SetSeries(Series{Values: []float64{1, 2}})
+	if chart.tickLabels != [6]string{"0", "1"} {
+		t.Fatalf("outdated ticks after shrinking chart: %v", chart.tickLabels)
+	}
 	if cap(chart.series[0].Values) > 8 {
 		t.Fatal("oversized sample buffer retained")
 	}

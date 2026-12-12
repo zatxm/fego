@@ -47,7 +47,8 @@ void fe_wake(void) {
         (*vm)->DetachCurrentThread(vm);
 }
 
-#define TILE 256
+// Shared with FegoActivity.Surface.TILE and the Android paint band height.
+#define TILE 64
 // A uniform opaque region needs no Java bitmap storage.
 static uint32_t solid_color(const uint8_t *pixels, int w, int h, int stride) {
     if (pixels[3] != 255)

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ebitengine/purego"
@@ -25,6 +27,7 @@ type waylandBackend struct {
 	shmRGBA                                                       bool
 	dispatch                                                      func()
 	pollFDs                                                       [2]unix.PollFd
+	poller                                                        *waylandPoller
 	eglDisplay                                                    uintptr
 	eglWindows                                                    int
 	eglIdleAt                                                     time.Time
@@ -74,6 +77,7 @@ func newWayland(dispatch func()) (Backend, error) {
 		b.release()
 		return nil, err
 	}
+	b.poller = newWaylandPoller(b.pollFDs)
 	return b, nil
 }
 
@@ -264,7 +268,14 @@ func (b *waylandBackend) poll(fds []unix.PollFd, timeout int) (int, error) {
 		}
 		fds[0].Events |= unix.POLLOUT
 	}
-	n, err := unix.Poll(fds, timeout)
+	var n int
+	var err error
+	if b.poller != nil && len(fds) == 2 && &fds[0] == &b.pollFDs[0] && fds[0].Events == unix.POLLIN && timeout != 0 {
+		n, err = b.poller.wait(fds, timeout)
+	} else {
+		// Clipboard pipes and a blocked Wayland flush have different events.
+		n, err = unix.Poll(fds, timeout)
+	}
 	if err != nil {
 		wl.cancel(b.display)
 		if errors.Is(err, unix.EINTR) {
@@ -285,6 +296,75 @@ func (b *waylandBackend) poll(fds []unix.PollFd, timeout int) (int, error) {
 	return n, nil
 }
 
+// Let Go park the UI goroutine while waiting for either the display or a
+// posted task. A blocking poll keeps the runtime monitoring a long syscall.
+type waylandPoller struct {
+	file     *os.File
+	raw      syscall.RawConn
+	ready    func(uintptr) bool
+	events   [2]unix.EpollEvent
+	n        int
+	err      error
+	deadline bool
+}
+
+func newWaylandPoller(fds [2]unix.PollFd) *waylandPoller {
+	fd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	if err != nil {
+		return nil
+	}
+	for i, f := range fds {
+		ev := unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(i)}
+		if unix.EpollCtl(fd, unix.EPOLL_CTL_ADD, int(f.Fd), &ev) != nil {
+			unix.Close(fd)
+			return nil
+		}
+	}
+	if unix.SetNonblock(fd, true) != nil {
+		unix.Close(fd)
+		return nil
+	}
+	file := os.NewFile(uintptr(fd), "wayland-poll")
+	raw, err := file.SyscallConn()
+	if err != nil || file.SetReadDeadline(time.Time{}) != nil {
+		file.Close()
+		return nil
+	}
+	p := &waylandPoller{file: file, raw: raw}
+	p.ready = func(fd uintptr) bool {
+		p.n, p.err = unix.EpollWait(int(fd), p.events[:], 0)
+		return p.n > 0 || p.err != nil
+	}
+	return p
+}
+
+func (p *waylandPoller) wait(fds []unix.PollFd, timeout int) (int, error) {
+	fds[0].Revents, fds[1].Revents = 0, 0
+	if timeout >= 0 || p.deadline {
+		var deadline time.Time
+		if timeout >= 0 {
+			deadline = time.Now().Add(time.Duration(timeout) * time.Millisecond)
+		}
+		if err := p.file.SetReadDeadline(deadline); err != nil {
+			return 0, err
+		}
+		p.deadline = timeout >= 0
+	}
+	if err := p.raw.Read(p.ready); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if p.err != nil {
+		return 0, p.err
+	}
+	for _, ev := range p.events[:p.n] {
+		fds[ev.Fd].Revents = int16(ev.Events)
+	}
+	return p.n, nil
+}
+
 func (b *waylandBackend) release() {
 	for w := range b.windows {
 		w.Close()
@@ -297,6 +377,10 @@ func (b *waylandBackend) release() {
 		wlForget(p)
 	}
 	wlForget(b.registry)
+	if b.poller != nil {
+		b.poller.file.Close()
+		b.poller = nil
+	}
 	wl.disconnect(b.display)
 	b.wakeMu.Lock()
 	unix.Close(b.wakeFD)

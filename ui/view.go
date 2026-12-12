@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"runtime"
 	"sync"
 	"time"
 
@@ -103,8 +104,8 @@ type regionHost interface {
 	PresentRegion(*image.RGBA)
 }
 
-// Bound region scratch memory; full repaints are painted and uploaded in bands.
-// The size matches one X11 upload request; smaller bands repeat more paint work.
+// Upper bound for a paint or raster band. Desktop uploads often have another
+// copy in a native staging buffer, so keep those bands smaller.
 const regionBandBytes = 384<<10 - 64
 
 // A band above this size is kept only while frames keep needing it: a frame
@@ -173,6 +174,7 @@ type view struct {
 	scrollCheck             *Element
 	scrollCopyOK            bool
 	painter                 Painter
+	rowSurface              image.RGBA
 	fling                   flingState
 	layoutGen               uint32
 	inLayout                bool
@@ -431,14 +433,36 @@ func (v *view) RefreshAccessibility() {
 	v.updateAccessibility()
 }
 
+func paintBandRows(d image.Rectangle) int {
+	// A small update (for example two selected rows) still fits a single
+	// upload. Limit scratch storage when the repaint needs multiple bands.
+	if d.Dy() <= regionBandBytes/(4*d.Dx()) {
+		return d.Dy()
+	}
+	limit := 192<<10 - 64
+	switch runtime.GOOS {
+	case "linux":
+		// Keep X11 staging within the 128 KiB idle upload budget.
+		limit = 128<<10 - 64
+	case "android":
+		// Keep whole rows of Android tiles together. Otherwise a theme
+		// change can turn a flat background into hundreds of bitmaps.
+		const tileRows = 64
+		limit = regionBandBytes
+		if d.Min.Y%tileRows == 0 && d.Dy() >= tileRows && 4*d.Dx()*tileRows <= limit {
+			return tileRows
+		}
+	}
+	rows := max(1, limit/(4*d.Dx()))
+	// Balance the last band without adding an extra paint traversal.
+	count := (d.Dy() + rows - 1) / rows
+	return (d.Dy() + count - 1) / count
+}
+
 func (v *view) paintBands(upload func(*image.RGBA)) {
 	v.bandMu.Lock()
 	for _, d := range v.dirty {
-		rows := max(1, regionBandBytes/(4*d.Dx()))
-		// Balance the last band across the same number of uploads. The largest
-		// batch then needs less scratch memory without another paint traversal.
-		count := (d.Dy() + rows - 1) / rows
-		rows = (d.Dy() + count - 1) / count
+		rows := paintBandRows(d)
 		for y := d.Min.Y; y < d.Max.Y; y += rows {
 			band := v.scratch(image.Rect(d.Min.X, y, d.Max.X, min(y+rows, d.Max.Y)))
 			v.paintRegion(band, band.Rect)

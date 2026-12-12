@@ -34,7 +34,10 @@ func openFontFile(path string) (io.ReaderAt, io.Closer, error) {
 		return nil, nil, err
 	}
 	info, err := f.Stat()
-	if err != nil || info.Size() <= 0 || info.Size() > 1<<31 || !info.Mode().IsRegular() {
+	// Small faces can fault most of the file into RSS just to render a few
+	// labels. Read their tables on demand and keep mappings for large fonts
+	// (notably CJK collections) with many scattered outline reads.
+	if err != nil || info.Size() <= 2<<20 || info.Size() > 1<<31 || !info.Mode().IsRegular() {
 		return f, f, nil
 	}
 	data, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ, syscall.MAP_SHARED)

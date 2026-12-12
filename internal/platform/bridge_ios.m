@@ -8,14 +8,67 @@
 #include <string.h>
 
 extern void FegoStart(void);
-static const int tileSize = 256;
+static const int tileSize = 128;
 
 @interface FegoTile : NSObject
 @property(nonatomic, strong) CALayer *layer;
 @property(nonatomic, assign) CGContextRef bitmap;
+@property(nonatomic) int width, height;
+@property(nonatomic) uint32_t solid;
 @property(nonatomic) BOOL dirty;
+- (BOOL)ensureBitmap;
+- (void)publish:(BOOL)compact;
 @end
 @implementation FegoTile
+- (BOOL)ensureBitmap {
+    if (_bitmap)
+        return YES;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    _bitmap = CGBitmapContextCreate(NULL, _width, _height, 8, _width * 4, space,
+                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!_bitmap)
+        return NO;
+    // A partial repaint or a scroll needs the previous pixels as well.
+    if (_solid) {
+        uint32_t *p = CGBitmapContextGetData(_bitmap);
+        for (int i = 0; i < _width * _height; i++)
+            p[i] = _solid;
+    }
+    return YES;
+}
+
+- (void)publish:(BOOL)compact {
+    _dirty = NO;
+    // Only scan on a full repaint. Scrolling keeps its writable tiles.
+    if (compact) {
+        const uint32_t *p = CGBitmapContextGetData(_bitmap);
+        const uint8_t *rgba = (const uint8_t *)p;
+        if (rgba[3] == 255) {
+            int n = _width * _height;
+            while (n > 1 && p[n - 1] == p[0])
+                n--;
+            if (n == 1) {
+                CGFloat components[] = {rgba[0] / 255.0, rgba[1] / 255.0, rgba[2] / 255.0, 1};
+                CGColorRef color = CGColorCreate(CGBitmapContextGetColorSpace(_bitmap), components);
+                _layer.backgroundColor = color;
+                CGColorRelease(color);
+                _solid = p[0];
+                CGContextRelease(_bitmap);
+                _bitmap = NULL;
+                return;
+            }
+        }
+    }
+    CGImageRef img = CGBitmapContextCreateImage(_bitmap);
+    if (img) {
+        _solid = 0;
+        _layer.backgroundColor = nil;
+        _layer.contents = (__bridge id)img;
+        CGImageRelease(img);
+    }
+}
+
 - (void)dealloc {
     if (_bitmap)
         CGContextRelease(_bitmap);
@@ -173,14 +226,9 @@ static NSUInteger utf16Index(NSString *s, NSUInteger count) {
                          UIAccessibilityIsSwitchControlRunning();
     char *state = fe_frame((int)size.width, (int)size.height, (float)scale, reset, accessibility);
     self.painting = NO;
-    for (FegoTile *t in self.changed) {
-        CGImageRef img = CGBitmapContextCreateImage(t.bitmap);
-        if (img) {
-            t.layer.contents = (__bridge id)img;
-            CGImageRelease(img);
-        }
-        t.dirty = NO;
-    }
+    BOOL compact = reset || self.changed.count == self.tiles.count;
+    for (FegoTile *t in self.changed)
+        [t publish:compact];
     [self.changed removeAllObjects];
     [CATransaction commit];
     if (state) {
@@ -204,14 +252,9 @@ static NSUInteger utf16Index(NSString *s, NSUInteger count) {
             if (!t) {
                 int tw = MIN(tileSize, (int)self.pixels.width - tx * tileSize),
                     th = MIN(tileSize, (int)self.pixels.height - ty * tileSize);
-                CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-                CGContextRef ctx = CGBitmapContextCreate(
-                    NULL, tw, th, 8, tw * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-                CGColorSpaceRelease(space);
-                if (!ctx)
-                    return;
                 t = [FegoTile new];
-                t.bitmap = ctx;
+                t.width = tw;
+                t.height = th;
                 t.layer = [CALayer layer];
                 CGFloat s = self.lastScale;
                 t.layer.contentsScale = s;
@@ -220,6 +263,8 @@ static NSUInteger utf16Index(NSString *s, NSUInteger count) {
                 [self.layer insertSublayer:t.layer atIndex:0];
                 self.tiles[key] = t;
             }
+            if (![t ensureBitmap])
+                return;
             // Release the previous snapshot before mutating the bitmap context.
             if (!t.dirty) {
                 t.layer.contents = nil;
@@ -250,8 +295,8 @@ static NSUInteger utf16Index(NSString *s, NSUInteger count) {
     for (int ty = r0; ty <= r1; ty++) {
         for (int tx = c0; tx <= c1; tx++) {
             FegoTile *t = self.tiles[@(((long long)ty << 32) | tx)];
-            if (!t || (int)CGBitmapContextGetWidth(t.bitmap) < MIN(tileSize, x + width - tx * tileSize) ||
-                (int)CGBitmapContextGetHeight(t.bitmap) < MIN(tileSize, y + height - ty * tileSize))
+            if (!t || t.width < MIN(tileSize, x + width - tx * tileSize) ||
+                t.height < MIN(tileSize, y + height - ty * tileSize) || ![t ensureBitmap])
                 return 0;
             [grid addObject:t];
         }

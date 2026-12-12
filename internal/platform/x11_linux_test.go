@@ -317,6 +317,9 @@ func testX11Native(t *testing.T, shm bool) {
 		t.Fatal(err)
 	}
 	w = window.(*xWindow)
+	// AllocsPerRun counts process-wide allocations. Let the asynchronous
+	// accessibility connection finish before measuring steady presentation.
+	<-w.accessReady
 	lib, err := purego.Dlopen("libX11.so.6", purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
 		t.Fatal(err)
@@ -502,9 +505,22 @@ func testX11Native(t *testing.T, shm bool) {
 							}) || !w.PresentGPURegions(img.Rect.Size(), func(upload func(*image.RGBA)) { upload(region) }) {
 								t.Error("OpenGL region upload or swap failed")
 							}
-							// Presents use EGL's own connection; wait for them before reading back.
-							syncX(b.eglXDisplay, 0)
-							actual := getImage(b.display, w.id, 0, 0, 160, 100, ^uintptr(0), 2)
+							// XSync flushes EGL's connection, but Xwayland may still
+							// have multiple queued frames. Wait for a changed pixel
+							// without repainting, then check the captured frame.
+							readFrame := func(x, y int32, want uintptr) *xImage {
+								syncX(b.eglXDisplay, 0)
+								deadline := time.Now().Add(250 * time.Millisecond)
+								for {
+									frame := getImage(b.display, w.id, 0, 0, 160, 100, ^uintptr(0), 2)
+									if frame == nil || getPixel(frame, x, y)&0xffffff == want || time.Now().After(deadline) {
+										return frame
+									}
+									xl.destroyImage(frame)
+									time.Sleep(time.Millisecond)
+								}
+							}
+							actual := readFrame(51, 61, 0x624c36)
 							if actual == nil {
 								t.Error("OpenGL readback failed")
 							} else {
@@ -525,13 +541,12 @@ func testX11Native(t *testing.T, shm bool) {
 									t.Errorf("present shader switch: %v", err)
 									return
 								}
-								syncX(b.eglXDisplay, 0)
-								read := getImage(b.display, w.id, 51, 61, 1, 1, ^uintptr(0), 2)
+								read := readFrame(51, 61, tc.pixel)
 								if read == nil {
 									t.Error("read switched shader")
 									return
 								}
-								pixel := getPixel(read, 0, 0) & 0xffffff
+								pixel := getPixel(read, 51, 61) & 0xffffff
 								xl.destroyImage(read)
 								if pixel != tc.pixel {
 									t.Errorf("switched shader pixel %#x, want %#x", pixel, tc.pixel)
@@ -545,8 +560,7 @@ func testX11Native(t *testing.T, shm bool) {
 									t.Error("OpenGL scroll copy rejected")
 									break
 								}
-								syncX(b.eglXDisplay, 0)
-								actual := getImage(b.display, w.id, 0, 0, 160, 100, ^uintptr(0), 2)
+								actual := readFrame(51, step.to, 0x624c36)
 								if actual == nil {
 									t.Error("OpenGL scroll readback failed")
 									break
@@ -572,8 +586,8 @@ func testX11Native(t *testing.T, shm bool) {
 									t.Error("full-window scroll")
 									return
 								}
-								syncX(b.eglXDisplay, 0)
-								read := getImage(b.display, w.id, 0, 0, 160, 100, ^uintptr(0), 2)
+								firstMoved := max(dy, 0)
+								read := readFrame(37, int32(firstMoved), uintptr((firstMoved-dy)<<16|37<<8))
 								if read == nil {
 									t.Error("read full-window scroll")
 									return
@@ -881,6 +895,43 @@ func checkGLScrollResize(t *testing.T, w *xWindow, img *image.RGBA) {
 	}
 	if !w.ScrollPixels(small, image.Pt(0, 4)) || scratchSize() != small.Size() {
 		t.Error("OpenGL did not regrow its scroll texture")
+	}
+}
+
+func TestTextureRowDamageMapping(t *testing.T) {
+	viewport := image.Rect(2, 3, 12, 11)
+	for offset := range viewport.Dy() {
+		rows := textureRows{rect: viewport, offset: offset}
+		for _, damage := range []image.Rectangle{
+			viewport, image.Rect(1, 1, 14, 13), image.Rect(0, 2, 4, 7),
+			image.Rect(10, 8, 13, 15), image.Rect(3, 4, 11, 9), image.Rect(0, 0, 2, 4),
+		} {
+			var seen [16][16]bool
+			rows.parts(damage, func(part image.Rectangle, dy int) {
+				if part.Empty() || !part.In(damage) {
+					t.Fatalf("invalid part %v of %v", part, damage)
+				}
+				for y := part.Min.Y; y < part.Max.Y; y++ {
+					for x := part.Min.X; x < part.Max.X; x++ {
+						want := y
+						if image.Pt(x, y).In(viewport) {
+							want = viewport.Min.Y + (y-viewport.Min.Y+offset)%viewport.Dy()
+						}
+						if seen[y][x] || y+dy != want {
+							t.Fatalf("offset %d, pixel (%d,%d) mapped to %d, want %d exactly once", offset, x, y, y+dy, want)
+						}
+						seen[y][x] = true
+					}
+				}
+			})
+			for y := damage.Min.Y; y < damage.Max.Y; y++ {
+				for x := damage.Min.X; x < damage.Max.X; x++ {
+					if !seen[y][x] {
+						t.Fatalf("offset %d, pixel (%d,%d) missing from %v", offset, x, y, damage)
+					}
+				}
+			}
+		}
 	}
 }
 
