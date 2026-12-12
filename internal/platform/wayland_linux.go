@@ -27,6 +27,7 @@ type waylandBackend struct {
 	pollFDs                                                       [2]unix.PollFd
 	eglDisplay                                                    uintptr
 	eglWindows                                                    int
+	eglIdleAt                                                     time.Time
 	wakeMu                                                        sync.Mutex
 	wakeFD                                                        int
 	quit                                                          bool
@@ -206,7 +207,9 @@ func (b *waylandBackend) Run() error {
 				b.dispatch()
 			}
 		}
-		b.input.repeat(time.Now())
+		now := time.Now()
+		b.expireEGL(now)
+		b.input.repeat(now)
 		b.ime.update()
 		for w := range b.windows {
 			w.service()
@@ -224,6 +227,9 @@ func (b *waylandBackend) timeout() int {
 		}
 	}
 	earliest(b.ime.timeout())
+	if at := b.eglIdleAt; !at.IsZero() {
+		earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+	}
 	for w := range b.windows {
 		if at := w.idleDeadline(); !at.IsZero() {
 			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
@@ -283,6 +289,7 @@ func (b *waylandBackend) release() {
 	for w := range b.windows {
 		w.Close()
 	}
+	b.releaseEGL()
 	b.ime.close()
 	b.clipboard.close()
 	b.input.close()

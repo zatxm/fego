@@ -367,6 +367,24 @@ func TestWaylandEGL(t *testing.T) {
 			if !w.SetGPUEnabled(false) || w.GPUActive() {
 				t.Error("could not switch to CPU presentation")
 			}
+			display := b.eglDisplay
+			if display == 0 || b.eglWindows != 0 || b.eglIdleAt.IsZero() || b.timeout() < 0 {
+				t.Fatal("missing EGL release deadline")
+			}
+			b.expireEGL(b.eglIdleAt.Add(-time.Millisecond))
+			if b.eglDisplay != display || !w.SetGPUEnabled(true) || !w.GPUActive() || !b.eglIdleAt.IsZero() || b.eglWindows != 1 {
+				t.Fatal("failed to resume an idle EGL display")
+			}
+			if !w.SetGPUEnabled(false) {
+				t.Fatal("second switch failed")
+			}
+			b.expireEGL(b.eglIdleAt)
+			if b.eglDisplay != 0 || !b.eglIdleAt.IsZero() {
+				t.Fatal("idle EGL display was retained")
+			}
+			if !w.SetGPUEnabled(true) || !w.GPUActive() {
+				t.Fatal("failed to reopen EGL after expiry")
+			}
 			return
 		}
 	}
@@ -457,5 +475,21 @@ func TestWaylandBeginBufferSkipDamage(t *testing.T) {
 	}
 	if p := got.img.RGBAAt(6, 7); p != (color.RGBA{9, 9, 9, 9}) {
 		t.Fatalf("damaged pixel copied unnecessarily: got %v, want untouched 9", p)
+	}
+}
+
+func TestWaylandEGLIdleDeadline(t *testing.T) {
+	b := &waylandBackend{eglWindows: 2}
+	b.retireEGLContext()
+	if !b.eglIdleAt.IsZero() {
+		t.Fatal("another window is still rendering")
+	}
+	b.retireEGLContext()
+	if b.eglIdleAt.IsZero() || b.timeout() < 0 {
+		t.Fatal("no deadline after last context")
+	}
+	b.expireEGL(b.eglIdleAt)
+	if !b.eglIdleAt.IsZero() {
+		t.Fatal("expired deadline causes busy polling")
 	}
 }

@@ -459,8 +459,7 @@ func (c *eglContext) Close() {
 	c.surface, c.context = 0, 0
 	if c.wayland != nil {
 		wlEGL.destroy(c.native)
-		c.wayland.eglWindows--
-		c.wayland.releaseEGL()
+		c.wayland.retireEGLContext()
 	} else {
 		c.b.eglContexts--
 		c.b.releaseEGL()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"time"
 
 	"github.com/ebitengine/purego"
 )
@@ -40,7 +41,24 @@ var loadWaylandEGL = sync.OnceValue(func() error {
 	return nil
 })
 
+// Keep only the display across short suspend/resume or renderer changes.
+// Contexts, textures, EGL surfaces and wl_egl_windows are destroyed immediately.
+// Repeated eglInitialize/eglTerminate can grow the driver's native allocator.
+func (b *waylandBackend) retireEGLContext() {
+	b.eglWindows--
+	if b.eglWindows == 0 {
+		b.eglIdleAt = time.Now().Add(time.Second)
+	}
+}
+
+func (b *waylandBackend) expireEGL(now time.Time) {
+	if !b.eglIdleAt.IsZero() && !now.Before(b.eglIdleAt) {
+		b.releaseEGL()
+	}
+}
+
 func (b *waylandBackend) releaseEGL() {
+	b.eglIdleAt = time.Time{}
 	if b.eglWindows == 0 && b.eglDisplay != 0 {
 		egl.terminate(b.eglDisplay)
 		b.eglDisplay = 0
@@ -87,6 +105,7 @@ func (w *waylandWindow) newGPUContext() (glContext, error) {
 		egl.destroyContext(display, ctx)
 		return nil, fmt.Errorf("create Wayland EGL surface: %#x", egl.getError())
 	}
+	b.eglIdleAt = time.Time{}
 	b.eglWindows++
 	c := &eglContext{display: display, surface: surface, context: ctx, wayland: b, native: native}
 	if err := c.initializePresent(); err != nil {
