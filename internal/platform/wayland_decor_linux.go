@@ -9,6 +9,7 @@ import (
 	"math"
 
 	fonttext "github.com/zatxm/fego/v26/internal/text"
+	imagedraw "golang.org/x/image/draw"
 )
 
 const (
@@ -231,7 +232,24 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 		w.decorFont = fonttext.New()
 	}
 	size := float32(13) * float32(w.scale) / 120
-	clip := image.Rectangle{Min: image.Pt(s(l+10), s(l)), Max: image.Pt(s(right-3*wlTitleButton), header)}.Intersect(dst.Rect)
+	left := s(l + 10)
+	clip := image.Rectangle{Min: image.Pt(left, s(l)), Max: image.Pt(s(right-3*wlTitleButton), header)}.Intersect(dst.Rect)
+	if w.titleIcon != nil {
+		side := max(1, s(20))
+		if w.titleIconRaster == nil || w.titleIconRaster.Bounds().Dx() != side {
+			w.titleIconRaster = image.NewRGBA(image.Rect(0, 0, side, side))
+			src := w.titleIcon.Bounds()
+			longest := max(src.Dx(), src.Dy())
+			width, height := max(1, side*src.Dx()/longest), max(1, side*src.Dy()/longest)
+			pos := image.Pt((side-width)/2, (side-height)/2)
+			imagedraw.ApproxBiLinear.Scale(w.titleIconRaster, image.Rect(0, 0, width, height).Add(pos), w.titleIcon, src, draw.Src, nil)
+		}
+		y := int(mid) - side/2
+		icon := image.Rect(left, y, left+side, y+side)
+		bounds := icon.Intersect(clip)
+		draw.Draw(dst, bounds, w.titleIconRaster, bounds.Min.Sub(icon.Min), draw.Over)
+		clip.Min.X = max(clip.Min.X, icon.Max.X+s(7))
+	}
 	if !clip.Empty() {
 		y := float32(s(l)) + (float32(header-s(l))-w.decorFont.LineHeight(size, false))/2
 		w.decorFont.Draw(dst, clip, w.title, float32(clip.Min.X), y, size, fg, false)

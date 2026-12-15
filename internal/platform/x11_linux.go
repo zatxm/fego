@@ -121,6 +121,7 @@ var xl struct {
 	defaultDepth         func(uintptr, int32) int32
 	connection           func(uintptr) int32
 	translateCoordinates func(uintptr, uintptr, uintptr, int32, int32, *int32, *int32, *uintptr) int32
+	ungrabPointer        func(uintptr, uintptr) int32
 	resources            func(uintptr) *byte
 	createWindow         func(uintptr, uintptr, int32, int32, uint32, uint32, uint32, uintptr, uintptr) uintptr
 	destroyWindow        func(uintptr, uintptr) int32
@@ -205,6 +206,7 @@ func loadX11() error {
 			name string
 			dest any
 		}{
+			{"XUngrabPointer", &xl.ungrabPointer},
 			{"XTranslateCoordinates", &xl.translateCoordinates}, {"XOpenDisplay", &xl.openDisplay}, {"XCloseDisplay", &xl.closeDisplay}, {"XDefaultScreen", &xl.defaultScreen}, {"XRootWindow", &xl.rootWindow}, {"XDefaultVisual", &xl.defaultVisual}, {"XDefaultDepth", &xl.defaultDepth}, {"XConnectionNumber", &xl.connection}, {"XResourceManagerString", &xl.resources},
 			{"XCreateSimpleWindow", &xl.createWindow}, {"XDestroyWindow", &xl.destroyWindow}, {"XMapWindow", &xl.mapWindow}, {"XUnmapWindow", &xl.unmapWindow}, {"XSelectInput", &xl.selectInput}, {"XStoreName", &xl.storeName}, {"XResizeWindow", &xl.resizeWindow}, {"XCreateGC", &xl.createGC}, {"XFreeGC", &xl.freeGC}, {"XCreateImage", &xl.createImage}, {"XDestroyImage", &xl.destroyImage}, {"XCopyArea", &xl.copyArea},
 			{"XFlush", &xl.flush}, {"XPending", &xl.pending}, {"XNextEvent", &xl.nextEvent}, {"XFilterEvent", &xl.filterEvent}, {"XInternAtom", &xl.internAtom}, {"XInternAtoms", &xl.internAtoms}, {"XSetWMProtocols", &xl.setProtocols}, {"XChangeProperty", &xl.changeProperty}, {"XGetWindowProperty", &xl.getProperty}, {"XDeleteProperty", &xl.deleteProperty}, {"XGetSelectionOwner", &xl.selectionOwner}, {"XSetSelectionOwner", &xl.setSelectionOwner}, {"XConvertSelection", &xl.convertSelection}, {"XSendEvent", &xl.sendEvent}, {"XFree", &xl.free},
@@ -1280,6 +1282,10 @@ func (w *xWindow) SetCursor(name string) {
 		shape = 108
 	case "ns-resize":
 		shape = 116
+	case "nwse-resize":
+		shape = 134
+	case "nesw-resize":
+		shape = 136
 	case "wait":
 		shape = 150
 	}

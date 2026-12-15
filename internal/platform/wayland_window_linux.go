@@ -44,6 +44,8 @@ type waylandWindow struct {
 	decorHover, decorPressed                                            int
 	decorColors                                                         [5]color.RGBA
 	decorFont                                                           *fonttext.System
+	titleIcon                                                           *image.NRGBA
+	titleIconRaster                                                     *image.RGBA
 	lastTitleClick                                                      uint32
 	lastTitleX, lastTitleY                                              float32
 	buffers                                                             [2]*waylandBuffer
@@ -60,7 +62,7 @@ func (b *waylandBackend) Open(o Options, emit func(Event)) (Window, error) {
 		return nil, errors.New("invalid Wayland window size")
 	}
 	w := &waylandWindow{b: b, emit: emit, wanted: image.Pt(o.Width, o.Height), minimum: o.Minimum, entered: make(map[uintptr]bool),
-		title: wlClean(o.Title), appID: wlClean(o.AppID), scale: 120, cursor: "default", decorDirty: true}
+		title: wlClean(o.Title), appID: wlClean(o.AppID), titleIcon: o.TitleBarIcon, scale: 120, cursor: "default", decorDirty: true}
 	if err := w.createSurface(); err != nil {
 		return nil, err
 	}
@@ -121,7 +123,11 @@ func (w *waylandWindow) mapSurface() {
 	}
 	w.setMinimum()
 	if w.decoration != 0 {
-		wlRequest(w.decoration, zxdgToplevelDecorationV1SetMode, zxdgToplevelDecorationV1ModeServerSide)
+		mode := zxdgToplevelDecorationV1ModeServerSide
+		if w.titleIcon != nil {
+			mode = zxdgToplevelDecorationV1ModeClientSide
+		}
+		wlRequest(w.decoration, zxdgToplevelDecorationV1SetMode, uintptr(mode))
 	}
 	if w.maximized {
 		wlRequest(w.top, xdgToplevelSetMaximized)

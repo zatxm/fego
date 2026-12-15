@@ -64,12 +64,38 @@ func (w *xWindow) Hide() {
 	xl.flush(w.b.display)
 }
 func (w *xWindow) Activate() {
+	xl.mapWindow(w.b.display, w.id)
+	w.wmMessage("_NET_ACTIVE_WINDOW", [5]int64{2})
+}
+
+func (w *xWindow) UseClientTitleBar() (func(int, int, int), func()) {
 	b := w.b
-	xl.mapWindow(b.display, w.id)
+	if xl.internAtom(b.display, "_NET_WM_MOVERESIZE", 1) == 0 {
+		return nil, nil
+	}
+	motif := xl.internAtom(b.display, "_MOTIF_WM_HINTS", 0)
+	hints := [5]uintptr{2} // MWM_HINTS_DECORATIONS, with no server decorations.
+	xl.changeProperty(b.display, w.id, motif, motif, 32, 0, unsafe.Pointer(&hints), int32(len(hints)))
+	xl.flush(b.display)
+	return func(x, y, direction int) {
+			var rootX, rootY int32
+			var child uintptr
+			if xl.translateCoordinates(b.display, w.id, b.root, int32(x), int32(y), &rootX, &rootY, &child) == 0 {
+				return
+			}
+			xl.ungrabPointer(b.display, 0)
+			w.wmMessage("_NET_WM_MOVERESIZE", [5]int64{int64(rootX), int64(rootY), int64(direction), 1, 1})
+		}, func() {
+			w.wmMessage("WM_CHANGE_STATE", [5]int64{3}) // IconicState
+		}
+}
+
+func (w *xWindow) wmMessage(name string, data [5]int64) {
+	b := w.b
 	event := xClientEvent{
 		xAny:    xAny{Kind: xClientMessage, Display: b.display, Window: w.id},
-		Message: xl.internAtom(b.display, "_NET_ACTIVE_WINDOW", 0),
-		Format:  32, Data: [5]int64{2},
+		Message: xl.internAtom(b.display, name, 0),
+		Format:  32, Data: data,
 	}
 	var raw xEvent
 	*(*xClientEvent)(unsafe.Pointer(&raw)) = event

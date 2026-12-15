@@ -135,9 +135,12 @@ func TestWaylandDecorHit(t *testing.T) {
 }
 
 func TestWaylandDecorOutline(t *testing.T) {
+	logo := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	logoColor := color.RGBA{16, 80, 200, 255}
+	draw.Draw(logo, logo.Bounds(), image.NewUniform(logoColor), image.Point{}, draw.Src)
 	for _, scale := range []uint32{120, 160, 240} {
 		px := func(n int) int { return waylandPixels(n, scale) }
-		w := waylandWindow{logical: image.Pt(400, 300), pixels: image.Pt(px(400), px(300)), scale: scale}
+		w := waylandWindow{logical: image.Pt(400, 300), pixels: image.Pt(px(400), px(300)), scale: scale, titleIcon: logo}
 		w.offset = image.Pt(px(wlResizeBorder), px(wlTitleHeight+wlResizeBorder))
 		surface, border := color.RGBA{250, 250, 250, 255}, color.RGBA{229, 229, 229, 255}
 		frame := image.NewRGBA(image.Rectangle{Max: w.pixels})
@@ -155,6 +158,7 @@ func TestWaylandDecorOutline(t *testing.T) {
 			{midX, w.pixels.Y - px(1), border}, {midX, w.pixels.Y - px(1) - 1, surface},
 			{midX, w.offset.Y - 1, border}, {midX, w.offset.Y, color.RGBA{}},
 			{0, 0, color.RGBA{}}, {w.pixels.X - 1, 0, color.RGBA{}},
+			{px(23), px(22), logoColor}, {px(23), px(15), surface},
 			{px(wlCornerRadius), 0, border}, {0, px(wlCornerRadius), border},
 			{0, w.pixels.Y - 1, border},
 		} {

@@ -64,7 +64,7 @@ type WindowOptions struct {
 	GPU                 bool        // opt in to hardware presentation when available
 	X11Render           bool        // X11 only: use the X server for GPU presentation without custom GLSL
 	Icon                image.Image // overrides the application icon
-	TitleBarIcon        image.Image // optional title-bar accessory on macOS
+	TitleBarIcon        image.Image // optional title-bar icon on macOS and client-decorated Wayland
 }
 
 // AppOptions sets application identity and lifetime before Run.
@@ -416,6 +416,18 @@ func (w *Window) ClientDecorations() bool {
 		return n.ClientDecorations()
 	}
 	return false
+}
+
+// UseClientTitleBar lets content replace X11 window decorations. It returns
+// native move/resize and minimize actions, or nil on other window systems.
+// Pass client coordinates in device pixels and an EWMH move/resize direction.
+func (w *Window) UseClientTitleBar() (moveResize func(int, int, int), minimize func()) {
+	if n, ok := w.native.(interface {
+		UseClientTitleBar() (func(int, int, int), func())
+	}); ok && !w.closed {
+		return n.UseClientTitleBar()
+	}
+	return nil, nil
 }
 
 // SetDecorationColors applies the content theme to client-rendered window decorations.
