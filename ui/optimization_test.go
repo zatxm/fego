@@ -556,6 +556,30 @@ func TestCollapsedTreeReleasesExpansionBuffer(t *testing.T) {
 	}
 }
 
+func TestCardShadowStaysBelowRoundedCorners(t *testing.T) {
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		for _, gap := range []float32{0, CardShadowHeight} {
+			card := Card().Size(140, 61).Radius(12)
+			parent := Box(card).Padding(0, 0, gap, 0)
+			host := NewTester(Column(parent).Padding(16), 200, 110)
+			host.Width, host.Height, host.Scale = int(200*scale), int(110*scale), scale
+			host.Document.live.frame(true)
+			img := host.Snapshot()
+			host.Close()
+			r := card.Bounds().pixels(scale)
+			bg := img.RGBAAt(0, 0)
+			for _, x := range []int{r.Min.X + 1, r.Max.X - 2} {
+				if img.RGBAAt(x, r.Max.Y-1) != bg {
+					t.Errorf("shadow crosses corner at x=%d, scale=%v, gap=%v", x, scale, gap)
+				}
+			}
+			if shadow := img.RGBAAt(r.Min.X+r.Dx()/2, r.Max.Y+1) != bg; shadow != (gap > 0) {
+				t.Errorf("shadow visible=%v, scale=%v, gap=%v", shadow, scale, gap)
+			}
+		}
+	}
+}
+
 func TestCardShadowPartialRepaintMatchesFull(t *testing.T) {
 	for _, scale := range []float32{.75, 1, 1.25, 2, 3} {
 		card := Card(Text("Shadow")).Size(140, 60)

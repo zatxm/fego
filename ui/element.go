@@ -255,6 +255,11 @@ func Grid(columns int, children ...*Element) *Element {
 	e.style.columns = columns
 	return e
 }
+
+// CardShadowHeight is the space in logical pixels below a Card that its
+// parent needs to leave unclipped to show the full shadow.
+const CardShadowHeight = 6
+
 func Card(children ...*Element) *Element {
 	e := Column(children...).Padding(24).Radius(14).Gap(24)
 	e.style.card = true
@@ -922,7 +927,7 @@ func (e *Element) Refresh() {
 func (e *Element) paintPadding(scale float32) int {
 	padding := float32(3)
 	if e.style.card {
-		padding = 6
+		padding = CardShadowHeight
 	}
 	return max(4, int(math.Ceil(float64(padding*scale))))
 }

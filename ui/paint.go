@@ -797,6 +797,10 @@ func mix(a, b Color, t float32) Color {
 	return Color{R: uint8(float32(a.R)*(1-t) + float32(b.R)*t), G: uint8(float32(a.G)*(1-t) + float32(b.G)*t), B: uint8(float32(a.B)*(1-t) + float32(b.B)*t), A: uint8(float32(a.A)*(1-t) + float32(b.A)*t)}
 }
 
+func darkBackground(c Color) bool {
+	return 299*int(c.R)+587*int(c.G)+114*int(c.B) < 128000
+}
+
 func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	if e.hidden || !e.rect.pixels(v.scale).Inset(-e.paintPadding(v.scale)).Overlaps(p.clip) {
 		return
@@ -869,10 +873,22 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		border = t.Ring
 	}
 	if s.card {
-		clipped := p.clip
-		p.clip = oldClip.Intersect(Rect{r.X - 3, r.Y + r.H - 1, r.W + 6, 7}.pixels(v.scale))
-		p.RoundRect(Rect{r.X - 2, r.Y + 2, r.W + 4, r.H + 4}, s.radius+2, RGBA(0, 0, 0, 10))
-		p.clip = clipped
+		// Start below the last pixel of the frame, even at fractional scales.
+		// A parent ending at the card edge must clip the entire shadow.
+		shadow := r
+		shadow.Y += CardShadowHeight
+		band := shadow.pixels(v.scale)
+		band.Min.Y = r.pixels(v.scale).Max.Y
+		if clip := oldClip.Intersect(band); !clip.Empty() {
+			clipped := p.clip
+			p.clip = clip
+			alpha := uint8(10)
+			if darkBackground(t.Background) {
+				alpha = 40
+			}
+			p.RoundRect(shadow, s.radius, RGBA(0, 0, 0, alpha))
+			p.clip = clipped
+		}
 	}
 	if p.clip.Empty() {
 		p.clip = oldClip
@@ -1094,7 +1110,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			track, thumb := t.InputBorder, t.Background
 			bounds := switchTrack(r)
 			knob := bounds.X + 9
-			dark := 299*int(t.Background.R)+587*int(t.Background.G)+114*int(t.Background.B) < 128000
+			dark := darkBackground(t.Background)
 			if e.checked {
 				track = t.Accent
 				knob = bounds.X + bounds.W - 9
