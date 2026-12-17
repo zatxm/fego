@@ -13,21 +13,18 @@ func (s *System) openNamedFont(filename, postscript string) *source {
 	}
 	sharedFontMu.Unlock()
 
-	r, file, err := openFontFile(filename)
+	collection, file, err := openFontCollection(filename)
 	if err != nil {
 		return nil
 	}
-	collection, err := sfnt.ParseCollectionReaderAt(r)
-	if err == nil {
-		singleFace := collection.NumFonts() == 1
-		for i := 0; i < collection.NumFonts(); i++ {
-			f, err := collection.Font(i)
-			if err != nil {
-				continue
-			}
-			if s.matchesFontName(f, singleFace, postscript) {
-				return s.shareFont(candidate{path: filename, index: i}, f, file, singleFace)
-			}
+	singleFace := collection.NumFonts() == 1
+	for i := 0; i < collection.NumFonts(); i++ {
+		f, err := collection.Font(i)
+		if err != nil {
+			continue
+		}
+		if s.matchesFontName(f, singleFace, postscript) {
+			return s.shareFont(candidate{path: filename, index: i}, f, file, singleFace)
 		}
 	}
 	file.Close()

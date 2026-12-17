@@ -7,10 +7,4 @@ import (
 	"os"
 )
 
-func openFontFile(path string) (io.ReaderAt, io.Closer, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	return f, f, nil
-}
+func mapFontFile(*os.File) ([]byte, io.Closer) { return nil, nil }

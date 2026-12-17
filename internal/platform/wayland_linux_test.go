@@ -463,6 +463,50 @@ func checkEGLScrollPixels(t *testing.T, gpu *gpuState) {
 		}
 	}
 	r := image.Rect(9, 11, 341, 279)
+	// Compare the queued rotation with an immediate CPU copy. Include
+	// uploads that replace all, some or none of the newly exposed pixels.
+	scroll := func(dy int) {
+		delta := image.Pt(0, dy)
+		if !gpu.scroll(r, delta) {
+			t.Fatalf("rejected scroll by %d", dy)
+		}
+		dst := r.Intersect(r.Add(delta))
+		draw.Draw(want, dst, want, dst.Min.Sub(delta), draw.Src)
+	}
+	for i, dy := range []int{19, -7, 124, 128, -127, -12} {
+		scroll(dy)
+		if p.edgeShift != dy {
+			t.Fatal("scroll copied the edge before the first upload")
+		}
+		edge := r
+		if dy > 0 {
+			edge.Max.Y = edge.Min.Y + dy
+		} else {
+			edge.Min.Y = edge.Max.Y + dy
+		}
+		if i%2 != 0 {
+			edge.Min.X += 22
+		}
+		draw.Draw(want, edge, image.NewUniform(color.RGBA{uint8(i), 17, 93, 255}), image.Point{}, draw.Src)
+		p.uploadRegion(want.SubImage(edge).(*image.RGBA))
+		check(-i - 1)
+	}
+	scroll(-37)
+	scroll(23)
+	check(-7)
+	viewport := r
+	for i, dy := range []int{134, -140, 215, -203, want.Rect.Dy()/2 + 1} {
+		if i == 4 {
+			// A different viewport crosses the boundaries of the row mapping.
+			r = want.Rect
+		}
+		scroll(dy)
+		check(-8 - i)
+		if p.scratch != 0 {
+			t.Fatal("a disjoint page jump allocated a scratch texture")
+		}
+	}
+	r = viewport
 	for i, dy := range []int{-8, -128, -128, -9, 27, 130, -130, 12, -17, 220, -15} {
 		if i == 7 {
 			if p.scratch != 0 {
@@ -470,12 +514,7 @@ func checkEGLScrollPixels(t *testing.T, gpu *gpuState) {
 			}
 			r = want.Rect
 		}
-		delta := image.Pt(0, dy)
-		if !gpu.scroll(r, delta) {
-			t.Fatalf("scroll step %d rejected", i)
-		}
-		dst := r.Intersect(r.Add(delta))
-		draw.Draw(want, dst, want, dst.Min.Sub(delta), draw.Src)
+		scroll(dy)
 		check(i)
 		// A strided upload across both the viewport and its wrap point.
 		patch := image.Rect(5, 7, 31, 284)

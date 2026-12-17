@@ -984,6 +984,15 @@ func TestVirtualListScrollCopiesMatchFullLayout(t *testing.T) {
 			if h.copies == 0 {
 				t.Fatalf("VirtualList did not reuse scroll pixels at scale %v left=%v", scale, leftBar)
 			}
+			// Jump to the last row of a height block, then cross the boundary
+			// in both directions with measured and unmeasured rows nearby.
+			list.ScrollTo(vlistPageSize - 1)
+			h.Step()
+			checkScrollPixels(t, h)
+			for _, dy := range []float32{52, -76} {
+				h.Send(fego.Event{Kind: fego.Scroll, X: (list.rect.X + 40) * scale, Y: (list.rect.Y + 40) * scale, DY: dy * scale})
+				checkScrollPixels(t, h)
+			}
 			list.keyDown(fego.Event{Kind: fego.KeyDown, Key: "a", Control: true})
 			if !list.allSelected || len(list.SelectedKeys()) != 200 {
 				t.Fatalf("Ctrl+A failed: allSelected=%v count=%d", list.allSelected, len(list.SelectedKeys()))

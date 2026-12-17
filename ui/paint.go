@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 	"unicode/utf8"
 
 	fonttext "github.com/zatxm/fego/v26/internal/text"
@@ -141,15 +142,18 @@ func (p *Painter) outsideCols(lo, hi float32) bool {
 
 const maxAlignedCornerRad = 32
 
-var (
-	alignedCornerCov   [maxAlignedCornerRad + 1][]float32
-	alignedCornerInset [maxAlignedCornerRad + 1][]float32
-)
+var alignedCorners [maxAlignedCornerRad + 1]struct {
+	once            sync.Once
+	coverage, inset []float32
+}
 
-func init() {
-	for rad := 1; rad <= maxAlignedCornerRad; rad++ {
-		cov := make([]float32, rad*rad)
-		in := make([]float32, rad)
+// Most windows use only a few radii. Share one immutable table per used
+// radius without allocating tables for all display scales at startup.
+func cornerTable(rad int) ([]float32, []float32) {
+	table := &alignedCorners[rad]
+	table.once.Do(func() {
+		data := make([]float32, rad*rad+rad)
+		cov, in := data[:rad*rad], data[rad*rad:]
 		r := float32(rad)
 		for row := range rad {
 			dy := r - (float32(row) + .5)
@@ -159,9 +163,9 @@ func init() {
 				cov[row*rad+col] = min(float32(1), max(float32(0), r+.5-float32(math.Sqrt(float64(dx*dx+dy*dy)))))
 			}
 		}
-		alignedCornerCov[rad] = cov
-		alignedCornerInset[rad] = in
-	}
+		table.coverage, table.inset = cov, in
+	})
+	return table.coverage, table.inset
 }
 
 func (p *Painter) pixel(x, y int, c Color) {
@@ -200,8 +204,7 @@ func (p *Painter) Rect(r Rect, c Color) {
 }
 func (p *Painter) roundRectAligned(b image.Rectangle, x0, y0, x1, y1 float32, radInt int, c Color) {
 	ix0, ix1, iy0, iy1 := int(x0), int(x1), int(y0), int(y1)
-	covTable := alignedCornerCov[radInt]
-	insetTable := alignedCornerInset[radInt]
+	covTable, insetTable := cornerTable(radInt)
 	ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
 	lanes := spreadRGBA(ink)
 	ca := float32(c.A)

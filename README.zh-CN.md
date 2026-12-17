@@ -31,7 +31,7 @@ Linux 默认使用 X11。设置 `FEGO_BACKEND=wayland` 可启用原生 Wayland�
 
 ## 快速开始
 
-安装 Go 1.27.4 或更高版本。在空目录中创建项目并添加依赖：
+安装 Go 1.27.5 或更高版本。在空目录中运行以下命令创建项目并添加 Fego 依赖。
 
 ```sh
 go mod init example.com/hello-fego

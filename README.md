@@ -31,7 +31,7 @@ CJK text needs system fonts with the appropriate glyphs. Noto Sans CJK is recomm
 
 ## Quick start
 
-Install Go 1.27.4 or newer. In an empty directory, create a project and add the dependency:
+Install Go 1.27.5 or newer. In an empty directory, run these commands to create a project and add Fego.
 
 ```sh
 go mod init example.com/hello-fego

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 最低 Go 版本升至 1.27.5，更新 `golang.org/x/image`、`golang.org/x/sys` 和 `golang.org/x/text`。
+
 - Linux 新增原生 Wayland 后端。设置 `FEGO_BACKEND=wayland` 可启用分数缩放、共享内存局部重绘和可选 EGL 呈现。启动失败时回退到 X11。
 - Wayland 窗口在后台且 10 秒内没有新帧时，释放共享内存帧缓冲（2560×1536 时约 15 MiB），合成器继续显示自己的副本。下次绘制或重新获得焦点时整窗重绘一次。
 

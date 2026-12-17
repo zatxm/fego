@@ -138,6 +138,11 @@ func TestChineseSystemFallback(t *testing.T) {
 		if runtime.GOOS == "android" || runtime.GOOS == "ios" {
 			t.Fatal("installed mobile fonts did not resolve Chinese")
 		}
+		if runtime.GOOS == "darwin" {
+			if _, err := os.Stat("/System/Library/Fonts/Hiragino Sans GB.ttc"); err == nil {
+				t.Fatal("macOS did not resolve Chinese despite an installed Hiragino Sans GB")
+			}
+		}
 		t.Skip("host has no supported system CJK font; portable fallback still tested")
 	}
 	if src.file == nil {
@@ -610,9 +615,20 @@ func TestSharedFontRefCount(t *testing.T) {
 }
 
 func TestSharedNamedFontRefCount(t *testing.T) {
+	t.Run("small", func(t *testing.T) { checkSharedNamedFont(t, false) })
+	t.Run("large", func(t *testing.T) { checkSharedNamedFont(t, true) })
+}
+
+func checkSharedNamedFont(t *testing.T, large bool) {
 	path := filepath.Join(t.TempDir(), "font.ttf")
 	if err := os.WriteFile(path, goregular.TTF, 0600); err != nil {
 		t.Fatal(err)
+	}
+	// Exercise the mapping path on Unix without requiring a system CJK font.
+	if large {
+		if err := os.Truncate(path, 3<<20); err != nil {
+			t.Fatal(err)
+		}
 	}
 	key := candidate{path: path}
 	s1, s2 := testSystem(t), testSystem(t)

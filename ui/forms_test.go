@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -87,6 +88,74 @@ func TestVirtualListRetainsVisibleRowsAndSelectsByKey(t *testing.T) {
 	test.Step()
 	if len(list.rows) > 25 || calls > 55 {
 		t.Fatalf("built %d and retained %d rows", calls, len(list.rows))
+	}
+}
+
+func TestVirtualListHeightBlocks(t *testing.T) {
+	const n = 5*vlistPageSize + 7
+	const estimate = 34.5
+	list := VirtualList(VirtualListOptions{Count: n, EstimatedHeight: estimate}, func(int) *Element { return Text("Row") })
+	var heights [n]float32
+	for i := range heights {
+		heights[i] = estimate
+	}
+	check := func() {
+		t.Helper()
+		var y float64
+		for i := 0; i <= list.options.Count; i++ {
+			if got := list.top(i); got != y || list.index(float32(y)) != i {
+				t.Fatalf("row %d at %g: top=%g index=%d", i, y, got, list.index(float32(y)))
+			}
+			if i > 0 && list.index(math.Nextafter32(float32(y), 0)) != i-1 {
+				t.Fatalf("row %d starts too early", i)
+			}
+			if i < list.options.Count {
+				y += float64(heights[i])
+			}
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		// Include an unmeasured block and a pair of cancelling deltas.
+		if i/vlistPageSize == 1 {
+			continue
+		}
+		heights[i] += float32(i%2)*5 - 2.5
+		list.measure(i, heights[i])
+	}
+	check()
+	list.RefreshFrom(3*vlistPageSize + 1)
+	for i := 3*vlistPageSize + 1; i < n; i++ {
+		heights[i] = estimate
+	}
+	check()
+	list.SetCount(vlistPageSize-1, false)
+	check()
+	list.SetCount(n, false)
+	for i := vlistPageSize - 1; i < n; i++ {
+		heights[i] = estimate
+	}
+	check()
+	for i := range heights {
+		list.measure(i, estimate)
+	}
+	if list.heightCount != 0 || list.heightPages != nil || list.sumPages != nil {
+		t.Fatal("empty height index still holds memory")
+	}
+}
+
+func TestVirtualListSparseHeightGrowth(t *testing.T) {
+	list := VirtualList(VirtualListOptions{Count: 1}, func(int) *Element { return Text("Row") })
+	list.measure(0, 17.25)
+	list.SetCount(math.MaxInt32-1, false)
+	last := list.options.Count - 1
+	list.measure(last, 42.5)
+	want := float64(last-1)*36 + 17.25 + 42.5
+	if list.top(last+1) != want || len(list.heightPages) != 2 {
+		t.Fatal("sparse measurements did not survive growth")
+	}
+	list.RefreshFrom(1)
+	if list.top(last+1) != float64(last)*36+17.25 || len(list.heightPages) != 1 {
+		t.Fatal("stale measurement after discarding the tail")
 	}
 }
 

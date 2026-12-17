@@ -28,3 +28,31 @@ func BenchmarkListScrolling(b *testing.B) {
 		h.Send(fego.Event{Kind: fego.Scroll, X: 20, Y: 20, DY: delta})
 	}
 }
+
+func BenchmarkVirtualHeights(b *testing.B) {
+	for _, rows := range []int{16, 100000} {
+		b.Run(fmt.Sprint(rows), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				list := VirtualList(VirtualListOptions{Count: 1000000}, func(int) *Element { return Text("") })
+				for i := range rows {
+					list.measure(i, 40+float32(i%7)/4)
+				}
+				if list.index(float32(list.top(rows))) != rows {
+					b.Fatal("lost row boundary")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTreeRows(b *testing.B) {
+	nodes := make([]*TreeNode, 10000)
+	for i := range nodes {
+		nodes[i] = &TreeNode{Label: "Row"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		Tree(nodes...)
+	}
+}

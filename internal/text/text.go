@@ -1126,6 +1126,29 @@ type candidate struct {
 	index int
 }
 
+// The last sharedFontRef keeps the file or mapping alive for sfnt. Parsing
+// the mapped bytes directly avoids copying large CJK tables into Go buffers.
+func openFontCollection(path string) (*sfnt.Collection, io.Closer, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	var collection *sfnt.Collection
+	var file io.Closer = f
+	if data, mapping := mapFontFile(f); data != nil {
+		f.Close()
+		file = mapping
+		collection, err = sfnt.ParseCollection(data)
+	} else {
+		collection, err = sfnt.ParseCollectionReaderAt(f)
+	}
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	return collection, file, nil
+}
+
 type sharedFont struct {
 	font       *sfnt.Font
 	file       io.Closer
@@ -1212,7 +1235,17 @@ func (s *System) openCJK(bold bool) *source {
 			return src
 		}
 	}
-	return s.openCandidates(fontCandidates("cjk", bold))
+	src := s.openCandidates(fontCandidates("cjk", bold))
+	if runtime.GOOS == "darwin" && !s.contains(src, '中') {
+		// Some macOS versions relocate PingFang and ship an STHeiti cmap
+		// that sfnt cannot parse. Match the fallback by name, not TTC order.
+		name := "HiraginoSansGB-W3"
+		if bold {
+			name = "HiraginoSansGB-W6"
+		}
+		return s.openNamedFont("/System/Library/Fonts/Hiragino Sans GB.ttc", name)
+	}
+	return src
 }
 
 func (s *System) openCandidates(candidates []candidate) *source {
@@ -1230,12 +1263,11 @@ func (s *System) openCandidates(candidates []candidate) *source {
 		}
 		sharedFontMu.Unlock()
 
-		r, f, err := openFontFile(c.path)
+		collection, f, err := openFontCollection(c.path)
 		if err != nil {
 			continue
 		}
-		collection, err := sfnt.ParseCollectionReaderAt(r)
-		if err != nil || c.index >= collection.NumFonts() {
+		if c.index >= collection.NumFonts() {
 			f.Close()
 			continue
 		}

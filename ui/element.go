@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -933,23 +934,31 @@ func (e *Element) paintPadding(scale float32) int {
 }
 
 func (e *Element) rebuildTree() {
-	e.own().visibleTree = e.visibleTree[:0]
-	seen := make(map[*TreeNode]bool)
+	old := e.visibleTree
+	rows := old[:0]
+	if cap(rows) < len(e.tree) {
+		rows = make([]treeRow, 0, len(e.tree))
+	}
+	seen := make(map[*TreeNode]struct{}, len(e.tree))
 	var walk func([]*TreeNode, int)
 	walk = func(nodes []*TreeNode, depth int) {
 		for _, n := range nodes {
-			if n == nil || seen[n] {
+			if _, duplicate := seen[n]; n == nil || duplicate {
 				panic("ui: tree nodes must be non-nil and have one parent")
 			}
-			seen[n] = true
-			e.own().visibleTree = append(e.visibleTree, treeRow{n, depth})
+			seen[n] = struct{}{}
+			rows = append(rows, treeRow{n, depth})
 			if e.expanded[n] {
+				rows = slices.Grow(rows, len(n.Children))
 				walk(n.Children, depth+1)
 			}
 		}
 	}
 	walk(e.tree, 0)
-	if cap(e.visibleTree) > max(256, len(e.visibleTree)*4) {
-		e.own().visibleTree = append([]treeRow(nil), e.visibleTree...)
+	if cap(rows) > max(256, len(rows)*4) {
+		rows = slices.Clone(rows)
+	} else if len(rows) < len(old) {
+		clear(old[len(rows):])
 	}
+	e.visibleTree = rows
 }

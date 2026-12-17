@@ -79,6 +79,7 @@ type glPresenter struct {
 	size         image.Point
 	texture      uint32
 	rows         textureRows
+	edgeShift    int // last row rotation, until its exposed strip is painted or restored
 	// Framebuffer 0 holds the frame, 1 is scratch for conventional copies.
 	framebuffers [2]uint32
 	scratch      uint32
@@ -247,6 +248,7 @@ func (s *gpuState) trimScratch(now time.Time) {
 func (p *glPresenter) resize(size image.Point, pixels unsafe.Pointer) {
 	g := &p.gl
 	p.rows = textureRows{}
+	p.edgeShift = 0
 	// Trim a scroll texture that is more than twice the new window area.
 	// Small resizes continue to reuse it.
 	if int64(p.scratchSize.X)*int64(p.scratchSize.Y) > 2*int64(size.X)*int64(size.Y) {
@@ -303,6 +305,7 @@ func (s *gpuState) presentRegions(size image.Point, paint func(func(*image.RGBA)
 }
 
 func (p *glPresenter) drawFrame() bool {
+	p.finishScroll(image.Rectangle{})
 	if c, ok := p.ctx.(interface{ drawBackBuffer(*glPresenter) bool }); ok {
 		return c.drawBackBuffer(p)
 	}
@@ -350,6 +353,9 @@ func (p *glPresenter) uploadRegion(img *image.RGBA) {
 }
 
 func (p *glPresenter) uploadPixels(r image.Rectangle, pixels []byte, stride int) {
+	if p.edgeShift != 0 && r.Overlaps(p.rows.rect) {
+		p.finishScroll(r)
+	}
 	p.rows.parts(r, func(part image.Rectangle, dy int) {
 		length := int32(0)
 		if stride != 4*part.Dx() {
@@ -399,48 +405,68 @@ func (s *gpuState) scroll(r image.Rectangle, delta image.Point) bool {
 	if dst.Empty() || !p.ctx.MakeCurrent() {
 		return false
 	}
-	if p.rows.offset != 0 && r != p.rows.rect && !p.linearizeRows() {
-		return false
-	}
-	// Only copy the exposed edge when it is disjoint from its destination.
-	// Small controls and large jumps use the normal scratch path.
-	if !p.custom && p.framebuffers[0] != 0 && r.Dx()*r.Dy() >= 256*256 && dst.Dy()*2 >= r.Dy() {
-		if !p.rotateRows(r, dst, delta.Y) {
+	p.finishScroll(image.Rectangle{})
+	switch {
+	case p.custom || p.framebuffers[0] == 0 || r.Dx()*r.Dy() < 256*256:
+		if !p.linearizeRows() || !p.copyThroughScratch(dst.Sub(delta), dst, r) {
 			return false
 		}
-	} else if !p.linearizeRows() || !p.copyThroughScratch(dst.Sub(delta), dst, r) {
-		return false
+	case dst.Dy()*2 <= r.Dy():
+		// A page jump moves disjoint strips. The current row mapping is
+		// one-to-one, so they cannot overlap in the texture either.
+		p.blitRows(p.rows, dst.Sub(delta), delta)
+		if p.gl.getError() != 0 {
+			p.copyFailed = true
+			return false
+		}
+	default:
+		if r != p.rows.rect && !p.linearizeRows() {
+			return false
+		}
+		p.rows = textureRows{rect: r, offset: (p.rows.offset - delta.Y + r.Dy()) % r.Dy()}
+		p.edgeShift = delta.Y
 	}
 	p.damage = append(p.damage, dst)
 	return true
 }
 
-func (p *glPresenter) rotateRows(r, dst image.Rectangle, dy int) bool {
-	next := textureRows{rect: r, offset: (p.rows.offset - dy + r.Dy()) % r.Dy()}
+// A scrolling control normally uploads the entire exposed edge immediately.
+// Only copy its old pixels when the upload is partial, another scroll starts,
+// or a caller presents the retained texture without repainting the edge.
+func (p *glPresenter) finishScroll(repaint image.Rectangle) {
+	dy := p.edgeShift
+	if dy == 0 {
+		return
+	}
+	p.edgeShift = 0
+	r := p.rows.rect
 	edge := r
 	if dy > 0 {
-		edge.Max.Y = dst.Min.Y
+		edge.Max.Y = r.Min.Y + dy
 	} else {
-		edge.Min.Y = dst.Max.Y
+		edge.Min.Y = r.Max.Y + dy
 	}
-	// Preserve the old edge until the caller paints it. A wrapped edge may
-	// cross the end of the texture in either the old or the new mapping.
+	if edge.In(repaint) {
+		return
+	}
+	old := textureRows{rect: r, offset: (p.rows.offset + dy + r.Dy()) % r.Dy()}
+	p.blitRows(old, edge, image.Point{})
+	// drawFrame and copyThroughScratch check errors before presentation.
+}
+
+// Copy disjoint texture regions. Either mapping can wrap within the strip.
+func (p *glPresenter) blitRows(old textureRows, src image.Rectangle, delta image.Point) {
 	p.bindFramebuffer(0x8d40, p.framebuffers[0])
-	p.rows.parts(edge, func(piece image.Rectangle, from int) {
-		next.parts(piece, func(part image.Rectangle, to int) {
-			p.blit(part.Add(image.Pt(0, from)), part.Add(image.Pt(0, to)))
+	old.parts(src, func(piece image.Rectangle, from int) {
+		p.rows.parts(piece.Add(delta), func(part image.Rectangle, to int) {
+			p.blit(part.Sub(delta).Add(image.Pt(0, from)), part.Add(image.Pt(0, to)))
 		})
 	})
 	p.bindFramebuffer(0x8ca9, 0)
-	if p.gl.getError() != 0 {
-		p.copyFailed = true
-		return false
-	}
-	p.rows = next
-	return true
 }
 
 func (p *glPresenter) linearizeRows() bool {
+	p.finishScroll(image.Rectangle{})
 	if p.rows.offset == 0 {
 		return true
 	}
