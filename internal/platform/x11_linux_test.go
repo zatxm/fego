@@ -224,6 +224,86 @@ func TestX11CoalescesResizes(t *testing.T) {
 	}
 }
 
+func TestX11ResizeTrimsScratch(t *testing.T) {
+	for _, width := range []int{64, 80} {
+		b := &xBackend{}
+		w := &xWindow{b: b, width: width, height: 10, lost: image.Rect(0, 0, width, 10),
+			unrestored: make([]image.Rectangle, 0, 32), restScratch: make([]image.Rectangle, 0, 32)}
+		b.windows = map[uintptr]*xWindow{1: w}
+		var paint Event
+		w.emit = func(e Event) {
+			switch e.Kind {
+			case Resize:
+				// Restoring odd columns leaves one rectangle per even column.
+				for x := 1; x < width; x += 2 {
+					w.restore(image.Rect(x, 0, x+1, 10))
+				}
+			case Paint:
+				paint = e
+			}
+		}
+		w.resized()
+		b.emitResizes()
+		if paint.X != 0 || paint.Y != 0 || paint.Width != width-1 || paint.Height != 10 {
+			t.Fatalf("lost exposure while trimming: %+v", paint)
+		}
+		want := 32
+		if width > 64 {
+			want = 0
+		}
+		if len(w.unrestored) != 0 || len(w.restScratch) != 0 || cap(w.unrestored) != want || cap(w.restScratch) != want {
+			t.Fatalf("width=%d: retained %d, %d", width, cap(w.unrestored), cap(w.restScratch))
+		}
+	}
+}
+
+func TestX11UnmapReleasesUploadsAndScratch(t *testing.T) {
+	filter, destroy, free := xRaw.filterEvent, xl.destroyImage, xl.free
+	detach, syncX, unmap := xs.detach, xs.sync, xs.shmdt
+	freePicture, freePixmap := xr.freePicture, xr.freePixmap
+	defer func() {
+		xRaw.filterEvent, xl.destroyImage, xl.free = filter, destroy, free
+		xs.detach, xs.sync, xs.shmdt = detach, syncX, unmap
+		xr.freePicture, xr.freePixmap = freePicture, freePixmap
+	}()
+	xRaw.filterEvent = purego.NewCallback(func() uintptr { return 0 })
+	var images, detached, unmapped, freed int
+	xl.destroyImage = func(*xImage) int32 { images++; return 1 }
+	xs.detach = func(uintptr, *xShmInfo) int32 { detached++; return 1 }
+	xs.sync = func(uintptr, int32) int32 { return 1 }
+	xs.shmdt = func(unsafe.Pointer) int32 { unmapped++; return 0 }
+	xl.free = func(unsafe.Pointer) int32 { freed++; return 1 }
+	var picture, pixmap uintptr
+	xr.freePicture = func(_, id uintptr) { picture = id }
+	xr.freePixmap = func(_, id uintptr) int32 { pixmap = id; return 1 }
+
+	b := &xBackend{}
+	p, c := testScratchPresenter(t)
+	w := &xWindow{b: b, id: 1, graphics: gpuState{renderer: p}, img: &xImage{}, imageBytes: xUploadBytes,
+		smallUploads: 3, uploadIdleAt: time.Now().Add(time.Second), render: xRenderPresenter{src: 3, pix: 4, dst: 5}}
+	shm := &xWindow{b: b, id: 2, imageBytes: 4096, shm: &xShm{img: &xImage{}, info: &xShmInfo{}}}
+	b.windows = map[uintptr]*xWindow{w.id: w, shm.id: shm}
+	notify := func(event, id uintptr) {
+		// UnmapNotify carries both the event window and the unmapped window.
+		e := xEvent{0: 18, 4: uint64(event), 5: uint64(id)}
+		b.event(&e)
+	}
+	notify(w.id, w.id)
+	notify(w.id, w.id)
+	if images != 1 || w.img != nil || w.imageBytes != 0 || w.smallUploads != 0 || !w.uploadIdleAt.IsZero() ||
+		picture != 3 || pixmap != 4 || w.render != (xRenderPresenter{dst: 5}) || shm.shm == nil {
+		t.Fatal("unmap did not release just the affected window's upload buffers")
+	}
+	if w.graphics.renderer != p || c.makeCalls != 1 || p.scratchSize != (image.Point{}) || !p.scratchUsed.IsZero() {
+		t.Fatal("unmap did not release GPU scratch while preserving the renderer")
+	}
+	notify(w.id, shm.id)
+	notify(w.id, shm.id)
+	if images != 2 || detached != 1 || unmapped != 1 || freed != 1 || shm.shm != nil || shm.imageBytes != 0 {
+		t.Fatal("small SHM staging buffer was not released exactly once")
+	}
+}
+
 func TestX11DamageCopy(t *testing.T) {
 	src := image.NewRGBA(image.Rect(10, 20, 13, 23))
 	src.SetRGBA(11, 21, color.RGBA{R: 10, G: 20, B: 30, A: 255})
@@ -473,6 +553,12 @@ func testX11Native(t *testing.T, shm bool) {
 						t.Error("XRender should retain regions")
 					}
 					w.Present(img, []image.Rectangle{img.Rect})
+					// Expire the upload band before repainting just the region.
+					w.uploadIdleAt = time.Now()
+					b.reclaimUploads(w.uploadIdleAt)
+					if w.render.pix != 0 || w.render.src != 0 || !w.GPUActive() {
+						t.Error("idle release did not retain just the XRender destination")
+					}
 					w.PresentRegion(region)
 					actual = getImage(b.display, w.id, 0, 0, 160, 100, ^uintptr(0), 2)
 					if actual == nil {
@@ -496,6 +582,9 @@ func testX11Native(t *testing.T, shm bool) {
 					if !w.AwaitGPU() || !w.GPUActive() {
 						t.Error("hardware OpenGL did not initialize")
 					} else {
+						if p := w.graphics.renderer; p.gl.blitFramebuffer != 0 && p.vao != 0 {
+							t.Error("OpenGL blit initialization allocated a VAO")
+						}
 						func() {
 							if !w.PresentGPURegions(img.Rect.Size(), func(upload func(*image.RGBA)) {
 								// Mix tightly packed and strided bands in the same frame.
@@ -892,6 +981,15 @@ func checkGLScrollResize(t *testing.T, w *xWindow, img *image.RGBA) {
 	}
 	if size := scratchSize(); size != (image.Point{}) {
 		t.Errorf("OpenGL retained %v scroll texture after window shrink", size)
+	}
+	var attachment func(uint32, uint32, uint32, *int32)
+	purego.RegisterFunc(&attachment, p.ctx.Proc("glGetFramebufferAttachmentParameteriv"))
+	var kind int32
+	p.bindFramebuffer(0x8ca9, p.framebuffers[1])
+	attachment(0x8ca9, 0x8ce0, 0x8cd0, &kind) // GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+	p.bindFramebuffer(0x8ca9, 0)
+	if kind != 0 {
+		t.Errorf("OpenGL scratch framebuffer still has attachment type %#x", kind)
 	}
 	if !w.ScrollPixels(small, image.Pt(0, 4)) || scratchSize() != small.Size() {
 		t.Error("OpenGL did not regrow its scroll texture")

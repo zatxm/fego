@@ -37,7 +37,14 @@ func (p *Painter) Disabled() bool { return p.disabled }
 
 func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 	r = r.Intersect(p.clip).Intersect(p.dst.Rect)
-	if r.Empty() || c.A == 0 {
+	if !r.Empty() {
+		p.fillClipped(r, c)
+	}
+}
+
+// fillClipped requires a non-empty rectangle inside both the clip and dst.
+func (p *Painter) fillClipped(r image.Rectangle, c Color) {
+	if c.A == 0 {
 		return
 	}
 	if c.A < 255 && r.In(p.solid) {
@@ -58,10 +65,18 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 			return
 		}
 		p.solid, p.solidColor = r, c
+		ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
 		if w == 4 {
-			ink := uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | 0xff000000
 			for y := r.Min.Y; y < r.Max.Y; y++ {
 				binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+				off += stride
+			}
+			return
+		}
+		if w == 8 {
+			pair := uint64(ink) | uint64(ink)<<32
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				binary.LittleEndian.PutUint64(pix[off:off+8:off+8], pair)
 				off += stride
 			}
 			return
@@ -80,7 +95,7 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 	p.solid = image.Rectangle{}
 	// Same per-pixel blend as pixel. A fixed color makes each channel a function
 	// of its destination byte, so larger fills look results up instead.
-	if r.Dx()*r.Dy() >= 512 {
+	if w != 4 && r.Dx()*r.Dy() >= 512 {
 		a := uint32(c.A)
 		inv := 255 - a
 		cr, cg, cb := uint32(c.R)*a+127, uint32(c.G)*a+127, uint32(c.B)*a+127
@@ -107,13 +122,23 @@ func (p *Painter) fillPixels(r image.Rectangle, c Color) {
 	inv64 := 255 - alpha
 	inkAlpha := spreadRGBA(ink)*alpha + 0x0080008000800080
 	if w == 4 {
-		for y := r.Min.Y; y < r.Max.Y; y++ {
-			d := pix[off : off+4 : off+4]
-			base := spreadRGBA(binary.LittleEndian.Uint32(d))
-			v := inkAlpha + base*inv64
-			v = ((v + ((v >> 8) & lanes)) >> 8) & lanes
-			binary.LittleEndian.PutUint32(d, uint32(v)|uint32(v>>24))
+		// Vertical borders often cross long runs of the same background.
+		d := pix[off : off+4 : off+4]
+		prevRaw := binary.LittleEndian.Uint32(d)
+		v := inkAlpha + spreadRGBA(prevRaw)*inv64
+		v = ((v + ((v >> 8) & lanes)) >> 8) & lanes
+		prevOut := uint32(v) | uint32(v>>24)
+		binary.LittleEndian.PutUint32(d, prevOut)
+		for y := r.Min.Y + 1; y < r.Max.Y; y++ {
 			off += stride
+			d = pix[off : off+4 : off+4]
+			raw := binary.LittleEndian.Uint32(d)
+			if raw != prevRaw {
+				v := inkAlpha + spreadRGBA(raw)*inv64
+				v = ((v + ((v >> 8) & lanes)) >> 8) & lanes
+				prevRaw, prevOut = raw, uint32(v)|uint32(v>>24)
+			}
+			binary.LittleEndian.PutUint32(d, prevOut)
 		}
 		return
 	}
@@ -214,7 +239,7 @@ func (p *Painter) roundRectAligned(b image.Rectangle, x0, y0, x1, y1 float32, ra
 		lo := max(b.Min.X, int(math.Ceil(float64(x0+inset))))
 		hi := min(b.Max.X, int(math.Floor(float64(x1-inset))))
 		if lo < hi {
-			p.fillPixels(image.Rect(lo, y, hi, y+1), c)
+			p.fillClipped(image.Rect(lo, y, hi, y+1), c)
 		}
 		if leftEnd := min(lo, b.Max.X); b.Min.X < leftEnd {
 			p.solid = image.Rectangle{}
@@ -255,7 +280,7 @@ func (p *Painter) roundRectAligned(b image.Rectangle, x0, y0, x1, y1 float32, ra
 	}
 	midStart, midEnd := max(b.Min.Y, iy0+radInt), min(b.Max.Y, iy1-radInt)
 	if midStart < midEnd {
-		p.fillPixels(image.Rect(b.Min.X, midStart, b.Max.X, midEnd), c)
+		p.fillClipped(image.Rect(b.Min.X, midStart, b.Max.X, midEnd), c)
 	}
 	botStart, botEnd := max(b.Min.Y, iy1-radInt), min(b.Max.Y, iy1)
 	for y := botStart; y < botEnd; y++ {
@@ -276,7 +301,7 @@ func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 		return
 	}
 	if rad <= 0 {
-		p.fillPixels(b, c)
+		p.fillClipped(b, c)
 		return
 	}
 	aligned := x0 == float32(math.Trunc(float64(x0))) && x1 == float32(math.Trunc(float64(x1))) && y0 == float32(math.Trunc(float64(y0))) && y1 == float32(math.Trunc(float64(y1)))
@@ -311,7 +336,7 @@ func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 		if lo < hi {
 			rowColor := c
 			rowColor.A = uint8(ca * min(float32(1), max(float32(0), min(py-y0+.5, y1-py+.5))))
-			p.fillPixels(image.Rect(lo, y, hi, end), rowColor)
+			p.fillClipped(image.Rect(lo, y, hi, end), rowColor)
 		}
 		spans := [2][2]int{{b.Min.X, min(lo, b.Max.X)}, {max(hi, b.Min.X), b.Max.X}}
 		for _, span := range spans {
@@ -366,7 +391,7 @@ func (p *Painter) RoundRect(r Rect, radius float32, c Color) {
 					if cov > 0 {
 						cc := c
 						cc.A = uint8(ca * cov)
-						p.fillPixels(image.Rect(x, y, x+1, end), cc)
+						p.fillClipped(image.Rect(x, y, x+1, end), cc)
 					}
 				}
 			}
@@ -391,8 +416,9 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 	length := float32(dx*dx) + float32(dy*dy)
 	// Pixel centers are half a pixel inside the bounds. Leave .01 for
 	// rounding, but keep the full padding when float32 loses that precision.
-	padding := min(width, rad)
-	if length < 1<<32 && width < 1<<16 {
+	padding := width
+	tightBounds := length < 1<<32 && width < 1<<16 && math.Abs(float64(x1)) < 1<<16 && math.Abs(float64(y1)) < 1<<16
+	if tightBounds {
 		padding = min(width, rad-.49)
 	}
 	if p.outsideRows(min(y1, y2)-padding, max(y1, y2)+padding) || p.outsideCols(min(x1, x2)-padding, max(x1, x2)+padding) {
@@ -452,69 +478,118 @@ func (p *Painter) Line(x1, y1, x2, y2, width float32, c Color) {
 		return
 	}
 
-	// Explicit rounding keeps ARM64 FMA and scalar edge coverage identical.
-	sloped := math.Abs(float64(dx)) > 2 && math.Abs(float64(dy)) > 2
-	var invSlope, minY, maxY, halfSpan float32
+	// Step the dot and cross products in float64. Away from the ends,
+	// |cross| / length gives the distance without a per-pixel projection.
+	dx64, dy64 := float64(dx), float64(dy)
+	length64 := dx64*dx64 + dy64*dy64
+	sqrtLen := math.Sqrt(length64)
+	invSqrtLen := 1.0 / sqrtLen
+	// The float32 projection rounds the dot, squared length and quotient,
+	// then the closest point, distance and coverage. Allow for these errors
+	// in pixels, including cancellation when adding the origin back.
+	const u = 0x1p-24
+	margin := u * (2*(math.Abs(float64(x1))+math.Abs(float64(y1))) + 12*(math.Abs(dx64)+math.Abs(dy64)+float64(rad)+1))
+	endMargin := margin * sqrtLen
+	// Test the fractional part and extract the alpha with a single
+	// conversion. Reserve one extra unit for truncation to fixed point.
+	const unit = 1 << 16
+	alphaScale := float64(ca) * unit
+	guard := int(min(unit/2, margin*alphaScale+1))
+	safe := uint16(unit - 2*guard)
+	inside, outside := float64(inner)-margin, float64(rad)+margin
+	innerCross, outerCross := inside*sqrtLen, outside*sqrtLen
+	sloped := tightBounds && math.Abs(dy64) > 2 && r.Dx() > 4 && dx != 0
+	var xCenter, invSlope, halfSpan float64
+	var minY, maxY float32
 	if sloped {
-		invSlope = dx / dy
+		// Offset by half a pixel so integer x denotes a pixel center.
+		// Step in float64 to avoid accumulating float32 error on tall lines.
+		invSlope = dx64 / dy64
+		xCenter = float64(x1) - .5 + (float64(r.Min.Y)+.5-float64(y1))*invSlope
 		minY, maxY = min(y1, y2), max(y1, y2)
-		halfSpan = rad*float32(math.Sqrt(float64(length)))/float32(math.Abs(float64(dy))) + .05
+		halfSpan = outerCross/math.Abs(dy64) + .05
 	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		py := float32(y) + .5
+		// A horizontal stroke has the same perpendicular distance all
+		// along a row, including the two rows retained for rounding.
+		if dy == 0 && (py-y1)*(py-y1) >= outer2 {
+			rowBase += stride
+			continue
+		}
 		left, right := r.Min.X, r.Max.X
 		if sloped {
-			xCenter := x1 + (py-y1)*invSlope
-			left = max(left, int(math.Floor(float64(xCenter-halfSpan-.5))))
-			right = min(right, int(math.Ceil(float64(xCenter+halfSpan-.5))))
+			left = max(left, int(math.Ceil(xCenter-halfSpan)))
+			right = min(right, int(math.Ceil(xCenter+halfSpan)))
+			xCenter += invSlope
 			if py-rad < minY || py+rad > maxY {
-				a := x1 + (max(minY, py-rad)-y1)*invSlope
-				b := x1 + (min(maxY, py+rad)-y1)*invSlope
+				a := x1 + (max(minY, py-rad)-y1)*float32(invSlope)
+				b := x1 + (min(maxY, py+rad)-y1)*float32(invSlope)
 				left = max(left, int(math.Floor(float64(min(a, b)-rad-.5))))
 				right = min(right, int(math.Ceil(float64(max(a, b)+rad+.5))))
 			}
 		}
 		if left < right {
 			yProjection := float32((py - y1) * dy)
+			rx, ry := float64(left)+.5-float64(x1), float64(py)-float64(y1)
+			dot, cross := rx*dx64+ry*dy64, rx*dy64-ry*dx64
 			off := rowBase + (left-rectMinX)*4
-			for x := left; x < right; x++ {
-				px := float32(x) + .5
-				projection := float32((px-x1)*dx) + yProjection
-				t := float32(0)
-				if projection > 0 {
-					t = 1
-					if projection < length {
-						t = projection / length
-					}
-				}
-				a, b := px-(x1+float32(t*dx)), py-(y1+float32(t*dy))
-				distance := float32(a*a) + float32(b*b)
-				if !(distance < outer2) {
-					off += 4
-					continue
-				}
-				if distance < inner2 && c.A == 255 {
-					binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
-					off += 4
+			for x := left; x < right; x, off, dot, cross = x+1, off+4, dot+dx64, cross+dy64 {
+				magnitude := math.Abs(cross)
+				if magnitude >= outerCross {
 					continue
 				}
 				alpha := c.A
-				if distance >= inner2 {
-					coverage := rad - float32(math.Sqrt(float64(distance)))
-					if !(coverage > 0) {
-						off += 4
-						continue
+				if dot > endMargin && dot < length64-endMargin {
+					if magnitude < innerCross {
+						if c.A == 255 {
+							binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
+							continue
+						}
+						goto paint
 					}
-					if coverage < 1 {
-						alpha = uint8(ca * coverage)
+					distance := magnitude * invSqrtLen
+					scaled := int((float64(rad) - distance) * alphaScale)
+					// Subtract the lower guard and use the low 16 bits
+					// to check both ends of the integer alpha interval.
+					if uint16(scaled-guard) < safe {
+						alpha = uint8(scaled >> 16)
+						goto paint
 					}
 				}
+				{
+					// Recompute from the pixel center with explicit float32
+					// rounding so FMA cannot change the final alpha.
+					px := float32(x) + .5
+					projection := float32((px-x1)*dx) + yProjection
+					t := float32(0)
+					if projection > 0 {
+						t = 1
+						if projection < length {
+							t = projection / length
+						}
+					}
+					a, b := px-(x1+float32(t*dx)), py-(y1+float32(t*dy))
+					distance := float32(a*a) + float32(b*b)
+					if !(distance < outer2) {
+						continue
+					}
+					if distance >= inner2 {
+						coverage := rad - float32(math.Sqrt(float64(distance)))
+						if !(coverage > 0) {
+							continue
+						}
+						if coverage < 1 {
+							alpha = uint8(ca * coverage)
+						}
+					}
+				}
+			paint:
 				if alpha == 255 {
 					binary.LittleEndian.PutUint32(pix[off:off+4:off+4], ink)
 				} else if alpha != 0 {
 					blendPacked(pix[off:off+4:off+4], lanes, uint64(alpha))
 				}
-				off += 4
 			}
 		}
 		rowBase += stride
@@ -568,6 +643,7 @@ func (p *Painter) opaqueImage(pixels []byte, stride int, dst, clip image.Rectang
 	dw, dh := dst.Dx(), dst.Dy()
 	start := (clip.Min.X - dst.Min.X) * sw
 	step, remainder := 4*(sw/dw), sw%dw
+	first, phase := 4*(start/dw), start%dw
 	previousY := -1
 	var previous []byte
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
@@ -578,9 +654,26 @@ func (p *Painter) opaqueImage(pixels []byte, stride int, dst, clip image.Rectang
 			continue
 		}
 		source := pixels[sy*stride:]
-		off, rem := 4*(start/dw), start%dw
+		off, rem := first, phase
 		if sw == dw {
 			copy(row, source[off:])
+		} else if sw < dw {
+			// Load once per run. Emit pairs while both samples still
+			// refer to this pixel, then any odd or clipped last sample.
+			for i := 0; i < len(row); off += 4 {
+				pixel := binary.LittleEndian.Uint32(source[off : off+4])
+				for rem < dw-sw && i+8 <= len(row) {
+					binary.LittleEndian.PutUint64(row[i:i+8], uint64(pixel)*0x100000001)
+					i += 8
+					rem += 2 * sw
+				}
+				if rem < dw && i < len(row) {
+					binary.LittleEndian.PutUint32(row[i:i+4], pixel)
+					i += 4
+					rem += sw
+				}
+				rem -= dw
+			}
 		} else {
 			for i := 0; i+3 < len(row); i += 4 {
 				binary.LittleEndian.PutUint32(row[i:i+4], binary.LittleEndian.Uint32(source[off:off+4]))
@@ -805,7 +898,7 @@ func darkBackground(c Color) bool {
 }
 
 func (v *view) paint(p *Painter, e *Element, disabled bool) {
-	if e.hidden || !e.rect.pixels(v.scale).Inset(-e.paintPadding(v.scale)).Overlaps(p.clip) {
+	if e.has(flagHidden) || !e.rect.pixels(v.scale).Inset(-e.paintPadding(v.scale)).Overlaps(p.clip) {
 		return
 	}
 	oldClip := p.clip
@@ -819,7 +912,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	v.paintFocus(p, e, r, title)
 	p.clip = p.clip.Intersect(e.clip.pixels(v.scale))
 	fieldClip := p.clip
-	disabled = disabled || e.disabled
+	disabled = disabled || e.has(flagDisabled)
 	t := &v.theme
 	primary := t.Accent
 	s := &e.style
@@ -847,7 +940,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	case sheetSurface, drawerSurface, dialogSurface:
 		bg = t.Background
 	}
-	if s.fgSet {
+	if s.has(styleFgSet) {
 		fg = s.fg
 	}
 	if disabled {
@@ -856,17 +949,17 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		}
 		primary = mix(primary, t.Surface, .55)
 	}
-	if s.bgSet {
+	if s.has(styleBgSet) {
 		bg = s.bg
-	} else if s.card && s.tone != dialogSurface {
+	} else if s.has(styleCard) && s.tone != dialogSurface {
 		bg = t.Surface
 	}
 	border := t.Border
 	if e.kind == kInput || e.kind == kEditor || e.kind == kSelect ||
-		(e.kind == kButton && e.style.button == outlinedButton && !e.primary) || s.tone == groupSurface || e.kind == kCheck || e.kind == kRadio || e.kind == kSwitch {
+		(e.kind == kButton && e.style.button == outlinedButton && !e.has(flagPrimary)) || s.tone == groupSurface || e.kind == kCheck || e.kind == kRadio || e.kind == kSwitch {
 		border = t.InputBorder
 	}
-	if s.borderSet && s.border.A != 0 {
+	if s.has(styleBorderSet) && s.border.A != 0 {
 		border = s.border
 	}
 	if !disabled && v.hover == e && e.onHover == nil {
@@ -875,7 +968,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	if v.focused == e && (v.focusVisible || e.kind == kInput || e.kind == kEditor) {
 		border = t.Ring
 	}
-	if s.card {
+	if s.has(styleCard) {
 		// Start below the last pixel of the frame, even at fractional scales.
 		// A parent ending at the card edge must clip the entire shadow.
 		shadow := r
@@ -904,11 +997,11 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	}
 	if s.tone == groupSurface || s.tone == segmentSurface {
 		p.frame(r, s.radius, border, bg)
-	} else if s.card && !s.borderSet || s.borderSet && s.border.A != 0 {
+	} else if s.has(styleCard) && !s.has(styleBorderSet) || s.has(styleBorderSet) && s.border.A != 0 {
 		inner := Rect{r.X + 1, r.Y + 1, r.W - 2, r.H - 2}
 		// A damaged area inside the opaque center cannot contain border pixels.
 		// Skip painting the border underneath pixels the surface replaces.
-		if s.card && bg.A == 255 && p.clip.In(inner.pixels(p.scale).Inset(int(math.Ceil(float64((s.radius+1)*p.scale))))) {
+		if s.has(styleCard) && bg.A == 255 && p.clip.In(inner.pixels(p.scale).Inset(int(math.Ceil(float64((s.radius+1)*p.scale))))) {
 			p.fillPixels(p.clip, bg)
 		} else {
 			p.RoundRect(r, s.radius, border)
@@ -963,7 +1056,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		for _, c := range e.children {
 			v.paint(p, c, disabled)
 		}
-		if e.scrollable && e.maxScroll() > 0 {
+		if e.has(flagScrollable) && e.maxScroll() > 0 {
 			thumb := max(24, r.H*r.H/e.contentH)
 			y := r.Y + (r.H-thumb)*e.scroll/e.maxScroll()
 			p.RoundRect(Rect{r.X + r.W - 5, y, 3, thumb}, 2, mix(t.Border, t.Muted, .3))
@@ -972,7 +1065,11 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		if v.textSelect != nil {
 			v.paintTextSelection(p, e)
 		}
-		label(v.labelText(e), r, fg, s.bold, false)
+		if e.has(flagPlainMarkdown) {
+			p.Label(e.text, r.X, r.Y, font, fg, s.has(styleBold))
+		} else {
+			label(v.labelText(e), r, fg, s.has(styleBold), false)
+		}
 	case kRichText:
 		if v.textSelect != nil {
 			v.paintTextSelection(p, e)
@@ -985,7 +1082,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			if sp.Link != "" {
 				c = t.Accent
 			}
-			p.drawLabel(text, x, y, font, c, sp.Bold || s.bold, sp.Italic)
+			p.drawLabel(text, x, y, font, c, sp.Bold || s.has(styleBold), sp.Italic)
 		}
 		if rw := e.richWrap; rw != nil {
 			for _, run := range rw.runs[rw.firstAt(e.clip.Y-r.Y):] {
@@ -1000,7 +1097,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		x := r.X
 		for _, sp := range e.spans {
 			draw(sp, sp.Text, x, r.Y)
-			sw, _ := v.text.Measure(sp.Text, font, sp.Bold || s.bold)
+			sw, _ := v.text.Measure(sp.Text, font, sp.Bold || s.has(styleBold))
 			x += sw
 		}
 	case kButton:
@@ -1150,7 +1247,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 				p.RoundRect(Rect{r.X + 1, cy - 7, 14, 14}, 3, fieldSurface(t, e))
 			}
 		}
-		label(e.text, Rect{textX, r.Y, r.W - (textX - r.X), r.H}, fg, s.bold, false)
+		label(e.text, Rect{textX, r.Y, r.W - (textX - r.X), r.H}, fg, s.has(styleBold), false)
 	case kSlider:
 		cy := r.Y + r.H/2
 		track := Rect{r.X + 8, cy - 3, r.W - 16, 6}
@@ -1222,7 +1319,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		p.Rect(Rect{title.X - 4, r.Y, title.W + 8, 1}, fieldSurface(t, e))
 		p.clip = fieldClip.Intersect(title.pixels(v.scale))
 		ink := t.Muted
-		if disabled || caption.disabled {
+		if disabled || caption.has(flagDisabled) {
 			ink = mix(ink, t.Surface, .45)
 		}
 		p.Label(caption.floatingLabel, title.X, title.Y, min(float32(12), v.font(caption)), ink, false)

@@ -411,3 +411,20 @@ func TestDeferredGPUStartKeepsSynchronousAPI(t *testing.T) {
 		t.Fatal("SetGPUEnabled returned before the hardware path was active", view)
 	}
 }
+
+func TestDispatchDropsOversizedSpareQueue(t *testing.T) {
+	a := NewApp()
+	noop := func() {}
+	for range 200 {
+		a.Post(noop)
+	}
+	a.dispatch()
+	if a.spareQueue != nil {
+		t.Fatalf("dispatch retained oversized spareQueue cap=%d", cap(a.spareQueue))
+	}
+	a.Post(noop)
+	a.dispatch()
+	if a.spareQueue == nil || cap(a.spareQueue) > 64 {
+		t.Fatalf("small queue was not reused: cap=%d", cap(a.spareQueue))
+	}
+}

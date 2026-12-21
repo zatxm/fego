@@ -39,16 +39,25 @@ type VirtualListOptions struct {
 }
 
 // Keep the measured heights at their original precision. The Fenwick tree
-// only needs a float64 sum per block, including sparse ancestor blocks.
+// only needs one float64 sum per block.
 const vlistPageSize = 128
+
+type heightPage struct {
+	block int
+	rows  *[vlistPageSize]float32
+}
 
 type VirtualListView struct {
 	*Element
 	options      VirtualListOptions
 	build        func(int) *Element
 	rows         map[int]*Element
-	heightPages  map[int]*[vlistPageSize]float32
+	heightPages  []heightPage
+	pageIndex    map[int]int
+	sparePages   [][vlistPageSize]float32
+	sums         []float64
 	sumPages     map[int]float64
+	sumCap       int
 	heightCount  int
 	chosen       map[int]struct{}
 	allSelected  bool
@@ -119,7 +128,7 @@ func (l *VirtualListView) Refresh() *VirtualListView {
 	clear(l.rows)
 	clear(l.children)
 	l.children = l.children[:0]
-	l.heightPages, l.sumPages, l.heightCount = nil, nil, 0
+	l.resetHeights()
 	l.first, l.last = -1, -1
 	l.lead = min(l.lead, l.options.Count-1)
 	l.anchor = -1
@@ -294,10 +303,10 @@ func (l *VirtualListView) top(i int) float64 {
 		return offset
 	}
 	block := i / vlistPageSize
-	for p := block; p > 0; p &= p - 1 {
-		offset += l.sumPages[p]
+	for p := min(block, l.sumCap); p > 0; p &= p - 1 {
+		offset += l.heightSum(p)
 	}
-	if page := l.heightPages[block]; page != nil {
+	if page := l.heightPage(block); page != nil {
 		for _, h := range page[:i%vlistPageSize] {
 			if h != 0 {
 				offset += float64(h) - estimate
@@ -319,14 +328,20 @@ func (l *VirtualListView) index(y float32) int {
 	for step := 1 << bits.Len(uint(blocks)) >> 1; step > 0; step >>= 1 {
 		next := block + step
 		if next <= blocks {
-			end := offset + float64(step*vlistPageSize)*estimate + l.sumPages[next]
+			end := offset + float64(step*vlistPageSize)*estimate
+			if next <= l.sumCap {
+				end += l.heightSum(next)
+			} else if block == 0 {
+				// Only the first interval can span the measured prefix.
+				end += l.heightSum(l.sumCap)
+			}
 			if end <= float64(y) {
 				block, offset = next, end
 			}
 		}
 	}
 	i := block * vlistPageSize
-	page := l.heightPages[block]
+	page := l.heightPage(block)
 	for j := 0; j < vlistPageSize && i < count; j++ {
 		h := estimate
 		if page != nil && page[j] != 0 {
@@ -341,9 +356,119 @@ func (l *VirtualListView) index(y float32) int {
 	return i
 }
 
+func (l *VirtualListView) resetHeights() {
+	l.heightPages, l.pageIndex, l.sparePages = nil, nil, nil
+	l.sums, l.sumPages, l.sumCap, l.heightCount = nil, nil, 0, 0
+}
+
+// Sequential measurements use the block number directly. Only displaced
+// pages (e.g. after a jump to the last row) need a map entry.
+func (l *VirtualListView) heightPage(block int) *[vlistPageSize]float32 {
+	if block < len(l.heightPages) && l.heightPages[block].block == block {
+		return l.heightPages[block].rows
+	}
+	if i, ok := l.pageIndex[block]; ok {
+		return l.heightPages[i].rows
+	}
+	return nil
+}
+
+func (l *VirtualListView) indexPage(i, block int) {
+	if i == block {
+		delete(l.pageIndex, block)
+		return
+	}
+	if l.pageIndex == nil {
+		l.pageIndex = make(map[int]int)
+	}
+	l.pageIndex[block] = i
+}
+
+func (l *VirtualListView) newHeightPage(block int) *[vlistPageSize]float32 {
+	i := len(l.heightPages)
+	if len(l.sparePages) == 0 {
+		// Grow from a single page up to 16 KiB slabs. After a trim,
+		// stop at the next aligned boundary before growing again.
+		l.sparePages = make([][vlistPageSize]float32, min(32, max(1, i&-i)))
+	}
+	rows := &l.sparePages[0]
+	l.sparePages = l.sparePages[1:]
+	l.heightPages = append(l.heightPages, heightPage{block, rows})
+	l.indexPage(i, block)
+	if block >= l.sumCap || l.sumPages != nil && l.denseSums(l.sumCap) {
+		l.resizeSums(max(l.sumCap, 1<<bits.Len(uint(block))))
+	}
+	return rows
+}
+
+func (l *VirtualListView) removeHeightPage(i int) {
+	last := len(l.heightPages) - 1
+	delete(l.pageIndex, l.heightPages[i].block)
+	if i != last {
+		// Keep the slabs packed so trimming a suffix releases whole slabs
+		// even if the rows were visited out of order.
+		page := l.heightPages[last]
+		*l.heightPages[i].rows = *page.rows
+		l.heightPages[i].block = page.block
+		l.indexPage(i, page.block)
+	}
+	l.heightPages[last] = heightPage{}
+	l.heightPages = l.heightPages[:last]
+}
+
+func (l *VirtualListView) heightSum(p int) float64 {
+	if l.sums != nil {
+		return l.sums[p-1]
+	}
+	return l.sumPages[p]
+}
+
+func (l *VirtualListView) denseSums(size int) bool {
+	// A small tree fits in 2 KiB. At one measured page in eight,
+	// storing its sparse ancestors individually also costs more.
+	return size <= 256 || len(l.heightPages)*8 >= size
+}
+
+func (l *VirtualListView) resizeSums(size int) {
+	if l.denseSums(size) {
+		sums := make([]float64, size)
+		copy(sums, l.sums)
+		for p, sum := range l.sumPages {
+			if p <= size {
+				sums[p-1] = sum
+			}
+		}
+		l.sums, l.sumPages = sums, nil
+	} else if l.sumPages == nil {
+		l.sumPages = make(map[int]float64)
+		for i, sum := range l.sums[:min(size, len(l.sums))] {
+			if sum != 0 {
+				l.sumPages[i+1] = sum
+			}
+		}
+		l.sums = nil
+	} else if size < l.sumCap {
+		for p := range l.sumPages {
+			if p > size {
+				delete(l.sumPages, p)
+			}
+		}
+	}
+	// Each doubling adds exactly one ancestor of the old tree. Its
+	// initial value is the previous root, even across a large jump.
+	for p := l.sumCap; p > 0 && p < size; p *= 2 {
+		if l.sums != nil {
+			l.sums[2*p-1] = l.sums[p-1]
+		} else if root := l.sumPages[p]; root != 0 {
+			l.sumPages[2*p] = root
+		}
+	}
+	l.sumCap = size
+}
+
 func (l *VirtualListView) measure(i int, height float32) {
 	block, slot := i/vlistPageSize, i%vlistPageSize
-	page := l.heightPages[block]
+	page := l.heightPage(block)
 	old := l.options.EstimatedHeight
 	if page != nil && page[slot] != 0 {
 		old = page[slot]
@@ -351,23 +476,24 @@ func (l *VirtualListView) measure(i int, height float32) {
 	if old == height {
 		return
 	}
-	if l.heightPages == nil {
-		l.heightPages = make(map[int]*[vlistPageSize]float32)
-		l.sumPages = make(map[int]float64)
-	}
 	if page == nil {
-		page = new([vlistPageSize]float32)
-		l.heightPages[block] = page
+		page = l.newHeightPage(block)
 	}
+	l.addHeight(block, float64(height)-float64(old))
 	if height == l.options.EstimatedHeight {
 		page[slot] = 0
 		l.heightCount--
 		if l.heightCount == 0 {
-			l.heightPages, l.sumPages = nil, nil
+			l.resetHeights()
 			return
 		}
 		if *page == [vlistPageSize]float32{} {
-			delete(l.heightPages, block)
+			i, ok := l.pageIndex[block]
+			if !ok {
+				i = block
+			}
+			l.removeHeightPage(i)
+			l.compactHeights(block)
 		}
 	} else {
 		if page[slot] == 0 {
@@ -375,60 +501,91 @@ func (l *VirtualListView) measure(i int, height float32) {
 		}
 		page[slot] = height
 	}
-	l.addHeight(block, float64(height)-float64(old), height == l.options.EstimatedHeight)
 }
 
-func (l *VirtualListView) addHeight(block int, delta float64, clearing bool) {
-	// Include ancestors beyond Count so appending rows preserves old sums.
-	for p := block + 1; p <= math.MaxInt32/vlistPageSize; p += p & -p {
+func (l *VirtualListView) addHeight(block int, delta float64) {
+	if l.sums != nil {
+		for p := block + 1; p <= l.sumCap; p += p & -p {
+			l.sums[p-1] += delta
+		}
+		return
+	}
+	for p := block + 1; p <= l.sumCap; p += p & -p {
 		l.sumPages[p] += delta
-		if clearing && l.sumPages[p] == 0 {
+		if l.sumPages[p] == 0 {
 			delete(l.sumPages, p)
 		}
 	}
 }
 
 func (l *VirtualListView) trimHeights(first int) {
-	if first < l.heightCount/4 || first == 0 {
-		// Rebuild a small prefix so the maps can shrink too.
-		old := l.heightPages
-		l.heightPages, l.sumPages, l.heightCount = nil, nil, 0
-		if first == 0 {
-			return
-		}
-		for block, page := range old {
-			base := block * vlistPageSize
-			if base < first {
-				for j, h := range page[:min(first-base, vlistPageSize)] {
-					if h != 0 {
-						l.measure(base+j, h)
-					}
-				}
-			}
-		}
+	if first == 0 {
+		l.resetHeights()
 		return
 	}
-	for block, page := range l.heightPages {
-		start := max(0, first-block*vlistPageSize)
+	if first/vlistPageSize >= l.sumCap {
+		return
+	}
+	// Iterate backwards because removing a page moves the last one
+	// (already processed) into its slot.
+	removed := -1
+	for i := len(l.heightPages) - 1; i >= 0; i-- {
+		page := l.heightPages[i]
+		start := max(0, first-page.block*vlistPageSize)
 		if start >= vlistPageSize {
 			continue
 		}
 		var delta float64
-		for _, h := range page[start:] {
+		for _, h := range page.rows[start:] {
 			if h != 0 {
 				l.heightCount--
 				delta += float64(l.options.EstimatedHeight) - float64(h)
 			}
 		}
 		if l.heightCount == 0 {
-			l.heightPages, l.sumPages = nil, nil
+			l.resetHeights()
 			return
 		}
-		clear(page[start:])
-		if *page == [vlistPageSize]float32{} {
-			delete(l.heightPages, block)
+		l.addHeight(page.block, delta)
+		if start != 0 {
+			clear(page.rows[start:])
+			if *page.rows != [vlistPageSize]float32{} {
+				continue
+			}
 		}
-		l.addHeight(block, delta, true)
+		l.removeHeightPage(i)
+		removed = max(removed, page.block)
+	}
+	if removed >= 0 {
+		l.compactHeights(removed)
+	}
+}
+
+func (l *VirtualListView) compactHeights(removed int) {
+	size := l.sumCap
+	if removed >= size/2 && len(l.heightPages) <= size/2 {
+		// A page in the upper half keeps the current root alive.
+		highest := 0
+		for i := len(l.heightPages) - 1; i >= 0 && highest < size/2; i-- {
+			highest = max(highest, l.heightPages[i].block)
+		}
+		size = 1 << bits.Len(uint(highest))
+	}
+	if size < l.sumCap || l.sums != nil && !l.denseSums(size) {
+		l.resizeSums(size)
+	}
+	l.sparePages = nil
+	if len(l.pageIndex) == 0 {
+		l.pageIndex = nil
+	}
+	if cap(l.heightPages) > 4*len(l.heightPages) {
+		l.heightPages = slices.Clone(l.heightPages)
+		if l.pageIndex != nil {
+			l.pageIndex = maps.Collect(maps.All(l.pageIndex))
+		}
+		if l.sumPages != nil {
+			l.sumPages = maps.Collect(maps.All(l.sumPages))
+		}
 	}
 }
 
@@ -441,14 +598,16 @@ func (l *VirtualListView) row(i int) *Element {
 	row.parent = l.Element
 	row.attach(l.view)
 	row.rowIndex = int32(i)
+	// The wrapper paints only its child. Use its text as the accessible
+	// name so even named rows can share noWidget.
 	if l.options.Name != nil {
-		row.label = l.options.Name(i)
+		row.text = l.options.Name(i)
 	} else if body.label != "" {
-		row.label = body.label
+		row.text = body.label
 	} else if body.text != "" {
-		row.label = body.text
+		row.text = body.text
 	} else {
-		row.label = "Row " + strconv.Itoa(i+1)
+		row.text = "Row " + strconv.Itoa(i+1)
 	}
 	l.rows[i] = row
 	return row

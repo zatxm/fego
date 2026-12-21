@@ -12,8 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	fonttext "github.com/zatxm/fego/v26/internal/text"
 )
 
 type waylandWindow struct {
@@ -34,16 +32,16 @@ type waylandWindow struct {
 	gpuFailed                                                           bool
 	gpuShader                                                           string
 	gpuDecor                                                            image.RGBA
+	gpuDecorIdleAt                                                      time.Time
 	gpuUpload                                                           image.RGBA
 	accessMu                                                            sync.Mutex
 	access                                                              *atspiBridge
 	accessPtr                                                           atomic.Pointer[atspiBridge]
 	accessReady                                                         chan struct{}
 	accessTried                                                         bool
-	decorDirty                                                          bool
+	decorDirty                                                          waylandDecorDamage
 	decorHover, decorPressed                                            int
 	decorColors                                                         [5]color.RGBA
-	decorFont                                                           *fonttext.System
 	titleIcon                                                           *image.NRGBA
 	titleIconRaster                                                     *image.RGBA
 	lastTitleClick                                                      uint32
@@ -62,7 +60,7 @@ func (b *waylandBackend) Open(o Options, emit func(Event)) (Window, error) {
 		return nil, errors.New("invalid Wayland window size")
 	}
 	w := &waylandWindow{b: b, emit: emit, wanted: image.Pt(o.Width, o.Height), minimum: o.Minimum, entered: make(map[uintptr]bool),
-		title: wlClean(o.Title), appID: wlClean(o.AppID), titleIcon: o.TitleBarIcon, scale: 120, cursor: "default", decorDirty: true}
+		title: wlClean(o.Title), appID: wlClean(o.AppID), titleIcon: o.TitleBarIcon, scale: 120, cursor: "default", decorDirty: decorFull}
 	if err := w.createSurface(); err != nil {
 		return nil, err
 	}
@@ -167,7 +165,9 @@ func (w *waylandWindow) toplevelEvent(_ uintptr, op uint32, raw *uintptr) {
 				}
 			}
 		}
-		w.decorDirty = w.decorDirty || maximized != w.maximized || activated != w.activated || tiled != w.tiled
+		if maximized != w.maximized || activated != w.activated || tiled != w.tiled {
+			w.decorDirty = decorFull
+		}
 		if suspended != w.suspended {
 			w.suspended = suspended
 			w.waiting = true
@@ -188,13 +188,18 @@ func (w *waylandWindow) service() {
 	}
 	if w.needsConfigure {
 		w.needsConfigure = false
+		oldScale := w.scale
 		w.configureSize()
+		if i := &w.b.input; w.scale != oldScale && i.pointerWindow == w && i.shape == 0 {
+			// A stationary pointer may change scale with its window.
+			i.setCursor(w, i.cursor.last)
+		}
 	}
 	if w.waiting && w.canPresent() {
 		w.waiting = false
 		w.emit(Event{Kind: PresentReady})
 	}
-	if w.decorDirty && w.shownFrame && w.canPresent() {
+	if w.decorDirty != decorClean && w.shownFrame && w.canPresent() {
 		if w.GPUActive() {
 			w.PresentGPURegions(w.contentPixels().Size(), func(func(*image.RGBA)) {})
 		} else if w.beginBuffer() != nil {
@@ -211,7 +216,10 @@ func (w *waylandWindow) service() {
 		w.releaseSpare()
 	}
 	w.graphics.trimScratch(now)
-	if w.released && w.decorDirty && w.canPresent() {
+	if at := w.gpuDecorIdleAt; !at.IsZero() && !now.Before(at) {
+		w.releaseGPUDecor()
+	}
+	if w.released && w.decorDirty != decorClean && w.canPresent() {
 		// Decorations changed while the frame was released: repaint it all.
 		w.released = false
 		w.emit(Event{Kind: Paint})
@@ -239,7 +247,7 @@ func (w *waylandWindow) SetTitle(s string) {
 		return
 	}
 	wlRequestString(w.top, xdgToplevelSetTitle, w.title)
-	w.decorDirty = true
+	w.dirtyHeader()
 }
 
 func (w *waylandWindow) SetSize(width, height int) {
@@ -342,29 +350,34 @@ func (w *waylandWindow) Close() {
 	w.access = nil
 	w.accessPtr.Store(nil)
 	w.accessMu.Unlock()
-	delete(w.b.windows, w)
+	if _, registered := w.b.windows[w]; registered {
+		delete(w.b.windows, w)
+		if len(w.b.windows) == 0 {
+			w.b.closeDecorFont()
+		}
+	}
 	if access != nil {
 		access.close()
 	}
 	w.destroySurface()
-	if w.decorFont != nil {
-		w.decorFont.Close()
-		w.decorFont = nil
-	}
+	w.titleIcon = nil
+	w.entered = nil
+	w.emit = nil
 }
 
 // Recreate the role when showing again. Some compositors do not send a fresh
 // initial configure for an unmapped role even after another empty commit.
 func (w *waylandWindow) destroySurface() {
+	w.titleIconRaster = nil
+	w.releaseBuffers()
+	w.closeGPU()
 	if w.surface == 0 {
 		return
 	}
 	delete(w.b.surfaces, w.surface)
 	w.b.input.removeWindow(w)
 	w.b.ime.removeWindow(w)
-	w.closeGPU()
 	w.stopFrame()
-	w.releaseBuffers()
 	wlDrop(w.token, xdgActivationTokenV1Destroy)
 	wlDrop(w.decoration, zxdgToplevelDecorationV1Destroy)
 	wlDrop(w.fractional, wpFractionalScaleV1Destroy)

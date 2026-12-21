@@ -170,15 +170,16 @@ func PieChart(slices []Slice, onSelect func(int)) *Element {
 		}
 		return -1
 	}
-	canvas.own().onPoint = func(x, y float32) { selectPart(partAt(x, y)) }
-	canvas.own().onHover = func(x, y float32) {
+	state := canvas.ownCanvas()
+	state.onPoint = func(x, y float32) { selectPart(partAt(x, y)) }
+	state.onHover = func(x, y float32) {
 		if i := partAt(x, y); i != hovered {
 			oldActive := activePart()
 			hovered = i
 			damageActiveChange(oldActive, activePart(), false)
 		}
 	}
-	canvas.own().onNavigate = func(key string) {
+	state.onNavigate = func(key string) {
 		switch key {
 		case "ArrowLeft", "ArrowUp":
 			selectPart(max(0, selected-1))

@@ -17,7 +17,7 @@ func (e *Element) FloatingLabel(title string) *Element {
 	}
 	if e.floatingLabel != title {
 		layout := (title == "") != (e.floatingLabel == "")
-		e.own().floatingLabel = title
+		e.ownInput().floatingLabel = title
 		e.touch(layout)
 	}
 	return e
@@ -29,7 +29,7 @@ const floatingLabelInset = 10
 func (e *Element) captionControl() *Element {
 	if e.style.tone == groupSurface {
 		for _, c := range e.children {
-			if !c.hidden && c.floatingLabel != "" {
+			if !c.has(flagHidden) && c.floatingLabel != "" {
 				return c
 			}
 		}
@@ -63,7 +63,7 @@ func floatingFrame(r Rect) Rect {
 // PersistentPlaceholder keeps the hint visible in an empty floating-label input even without focus.
 func (e *Element) PersistentPlaceholder(show bool) *Element {
 	if e.persistentPlaceholder != show {
-		e.own().persistentPlaceholder = show
+		e.ownInput().persistentPlaceholder = show
 		e.touch(false)
 	}
 	return e

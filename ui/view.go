@@ -218,6 +218,16 @@ func (v *view) Close() {
 		v.doc.dialogDismissed()
 	}
 	v.doc.live = nil
+	v.access = nil
+	v.accessNodes = nil
+	v.dirty = nil
+	v.dialogLines = nil
+	v.textSelect = nil
+	v.canvas = nil
+	v.popup, v.popupState = nil, popup{}
+	v.popover = popover{}
+	v.tip = tooltip{}
+	v.rowSurface = image.RGBA{}
 	v.text.Close()
 	if v.mono != nil {
 		v.mono.Close()
@@ -413,7 +423,11 @@ func (v *view) frame(force bool) {
 		v.host.Present(v.img, damage)
 	}
 	v.paints += uint64(len(v.dirty))
-	v.dirty = v.dirty[:0]
+	if cap(v.dirty) > 16 {
+		v.dirty = nil
+	} else {
+		v.dirty = v.dirty[:0]
+	}
 	v.flushAccessibility()
 }
 
@@ -555,12 +569,12 @@ func (v *view) releaseBand() {
 
 func (v *view) dialogOpaqueInterior() image.Rectangle {
 	d := v.dialog
-	if d == nil || d.hidden || v.needsLayout {
+	if d == nil || d.has(flagHidden) || v.needsLayout {
 		return image.Rectangle{}
 	}
 	s := &d.style
 	var opaque bool
-	if s.bgSet {
+	if s.has(styleBgSet) {
 		opaque = s.bg.A == 255
 	} else {
 		switch s.tone {
@@ -569,7 +583,7 @@ func (v *view) dialogOpaqueInterior() image.Rectangle {
 		case commandSurface:
 			opaque = v.theme.Surface.A == 255
 		default:
-			opaque = s.card && v.theme.Surface.A == 255
+			opaque = s.has(styleCard) && v.theme.Surface.A == 255
 		}
 	}
 	if !opaque {

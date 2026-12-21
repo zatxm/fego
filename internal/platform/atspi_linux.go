@@ -7,6 +7,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,23 +41,100 @@ type atspiNodeMeta struct {
 }
 type atspiNodeText struct{ label, value string }
 type atspiNodeState struct {
-	disabled, focused, checked, selected bool
 	number                               float64
-	caret, selectionStart, selectionEnd  int
+	caret, selectionStart, selectionEnd  int32
+	disabled, focused, checked, selected bool
 }
 
-func atspiStateOf(n AccessNode) atspiNodeState {
-	return atspiNodeState{n.Disabled, n.Focused, n.Checked, n.Selected, n.Number, n.Caret, n.SelectionStart, n.SelectionEnd}
+func (s *atspiNodeState) set(n *AccessNode) {
+	s.number, s.caret = n.Number, int32(n.Caret)
+	s.selectionStart, s.selectionEnd = int32(n.SelectionStart), int32(n.SelectionEnd)
+	s.disabled, s.focused, s.checked, s.selected = n.Disabled, n.Focused, n.Checked, n.Selected
+}
+
+func (s *atspiNodeState) matches(n *AccessNode) bool {
+	return s.number == n.Number && s.caret == int32(n.Caret) && s.selectionStart == int32(n.SelectionStart) &&
+		s.selectionEnd == int32(n.SelectionEnd) && s.disabled == n.Disabled && s.focused == n.Focused &&
+		s.checked == n.Checked && s.selected == n.Selected
+}
+
+// AT-SPI coordinates and text offsets are signed 32-bit integers.
+type atspiBounds struct{ minX, minY, maxX, maxY int32 }
+
+func atspiBoundsOf(r image.Rectangle) atspiBounds {
+	return atspiBounds{int32(r.Min.X), int32(r.Min.Y), int32(r.Max.X), int32(r.Max.Y)}
+}
+
+func (b atspiBounds) rectangle() image.Rectangle {
+	return image.Rectangle{Min: image.Pt(int(b.minX), int(b.minY)), Max: image.Pt(int(b.maxX), int(b.maxY))}
+}
+
+const atspiChunkSize = 64
+
+type atspiChange uint8
+
+const (
+	atspiTextChanged atspiChange = 1 << iota
+	atspiBoundsChanged
+	atspiStateChanged
+	atspiMetaChanged
+)
+
+// A column starts flat. Only partial updates need a chunk directory, whose
+// unchanged entries point directly to immutable slices in prior snapshots.
+type atspiColumn[T any] struct {
+	flat   []T
+	chunks [][]T
+}
+
+func (c atspiColumn[T]) chunk(i int) []T {
+	if c.chunks != nil {
+		return c.chunks[i]
+	}
+	start := i * atspiChunkSize
+	end := min(start+atspiChunkSize, len(c.flat))
+	return c.flat[start:end:end]
+}
+
+func (c atspiColumn[T]) at(i int) T {
+	return c.chunk(i / atspiChunkSize)[i%atspiChunkSize]
+}
+
+func (c atspiColumn[T]) updated(size int, dirty []atspiChange, field atspiChange, fill func([]T, int)) atspiColumn[T] {
+	count := 0
+	for _, flags := range dirty {
+		if flags&field != 0 {
+			count++
+		}
+	}
+	if count == 0 {
+		return c
+	}
+	if count*2 > len(dirty) {
+		flat := make([]T, size)
+		fill(flat, 0)
+		return atspiColumn[T]{flat: flat}
+	}
+	chunks := make([][]T, len(dirty))
+	for i, flags := range dirty {
+		prev := c.chunk(i)
+		if flags&field == 0 {
+			chunks[i] = prev
+			continue
+		}
+		chunks[i] = make([]T, len(prev))
+		fill(chunks[i], i*atspiChunkSize)
+	}
+	return atspiColumn[T]{chunks: chunks}
 }
 
 type atspiTree struct {
 	nodes            []atspiNodeMeta
-	text             []atspiNodeText
-	bounds           []image.Rectangle
-	states           []atspiNodeState
+	text             atspiColumn[atspiNodeText]
+	bounds           atspiColumn[atspiBounds]
+	states           atspiColumn[atspiNodeState]
 	positions        map[uint64]int
 	children         map[uint64][]uint64
-	order            []uint64
 	index            map[uint64]int32
 	localCoordinates bool
 	origin           image.Point
@@ -213,14 +291,12 @@ func (a *atspiBridge) refreshSubscriptions() {
 }
 func atspiEventName(event string) string {
 	event = strings.ToLower(strings.ReplaceAll(event, "-", ""))
-	fields := strings.Split(event, ":")
-	for i, field := range fields {
-		if field == "" {
-			fields = fields[:i]
-			break
-		}
+	// An empty component ends the subscription prefix.
+	if strings.HasPrefix(event, ":") {
+		return ""
 	}
-	return strings.Join(fields, ":")
+	prefix, _, _ := strings.Cut(event, "::")
+	return strings.TrimSuffix(prefix, ":")
 }
 func (a *atspiBridge) wants(name, detail string) bool {
 	subscriptions := a.listeners.Load()
@@ -252,11 +328,10 @@ func (a *atspiBridge) objects() map[string]any {
 	}
 }
 func (a *atspiBridge) ref(id uint64) atspiRef {
-	path := dbusPath(string(atspiBase) + "/n" + strconv.FormatUint(id, 10))
 	if id == 0 {
-		path = atspiRoot
+		return atspiRef{a.name, atspiRoot}
 	}
-	return atspiRef{a.name, path}
+	return atspiRef{a.name, dbusPath(string(atspiBase) + "/n" + strconv.FormatUint(id, 10))}
 }
 func atspiNull() atspiRef { return atspiRef{"", "/org/a11y/atspi/null"} }
 func atspiError(s string) *dbusError {
@@ -360,13 +435,18 @@ func (a *atspiBridge) close() {
 	a.closed = true
 	a.queue = nil
 	a.mu.Unlock()
+	a.publishMu.Lock()
+	clear(a.pending.nodes)
+	a.pending = atspiPending{}
+	a.dirty.Store(false)
+	a.publishMu.Unlock()
 	a.conn.Close()
 }
 func (a *atspiBridge) signal(id uint64, name, detail string, arg1, arg2 int32, value any) {
 	if !a.wants(name, detail) {
 		return
 	}
-	_ = a.conn.Emit(a.ref(id).Path, atspiPrefix+"Event.Object", name, detail, arg1, arg2, dbusMakeVariant(value), map[string]dbusVariant{})
+	_ = a.conn.Emit(a.ref(id).Path, atspiPrefix+"Event.Object", name, detail, arg1, arg2, dbusMakeVariant(value), map[string]dbusVariant(nil))
 }
 
 // set accepts borrowed nodes from the UI thread.
@@ -374,15 +454,23 @@ func (a *atspiBridge) set(title string, bounds image.Rectangle, origin image.Poi
 	a.publishMu.Lock()
 	if s := a.listeners.Load(); s != nil && len(s.events) > 0 {
 		// Event diffs must follow every change in order.
+		if cap(a.pending.nodes) > 0 {
+			clear(a.pending.nodes)
+			a.pending.nodes = nil
+		}
 		a.dirty.Store(false)
 		a.update(title, bounds, origin, nodes)
 	} else {
 		p := &a.pending
 		p.title, p.bounds, p.origin = title, bounds, origin
-		if len(nodes) < len(p.nodes) {
-			clear(p.nodes[len(nodes):])
+		if cap(p.nodes) > max(64, 4*len(nodes)) {
+			p.nodes = slices.Clone(nodes)
+		} else {
+			if len(nodes) < len(p.nodes) {
+				clear(p.nodes[len(nodes):])
+			}
+			p.nodes = append(p.nodes[:0], nodes...)
 		}
-		p.nodes = append(p.nodes[:0], nodes...)
 		a.dirty.Store(true)
 	}
 	a.populated.Store(true)
@@ -402,6 +490,12 @@ func (a *atspiBridge) current() *atspiTree {
 		if a.dirty.Load() {
 			p := &a.pending
 			a.update(p.title, p.bounds, p.origin, p.nodes)
+			clear(p.nodes)
+			if cap(p.nodes) > 64 {
+				p.nodes = nil
+			} else {
+				p.nodes = p.nodes[:0]
+			}
 			a.dirty.Store(false)
 		}
 		a.publishMu.Unlock()
@@ -409,133 +503,184 @@ func (a *atspiBridge) current() *atspiTree {
 	return a.tree.Load()
 }
 
+// changes checks topology and records which columns need replacing in each
+// chunk. The first two rows are the application and its window.
+func (t *atspiTree) changes(title string, bounds atspiBounds, nodes []AccessNode, dirty []atspiChange) (atspiChange, bool) {
+	var changed atspiChange
+	for k := range dirty {
+		text, rects, states := t.text.chunk(k), t.bounds.chunk(k), t.states.chunk(k)
+		var flags atspiChange
+		if k == 0 {
+			if text[0].label != title {
+				flags |= atspiTextChanged
+			}
+			if rects[0] != bounds {
+				flags |= atspiBoundsChanged
+			}
+		}
+		start := k * atspiChunkSize
+		for i := max(2, start); i < start+len(text); i++ {
+			n := &nodes[i-2]
+			parent := n.Parent
+			if parent == 0 {
+				parent = atspiWindow
+			}
+			prior := &t.nodes[i]
+			if n.ID != prior.id || parent != prior.parent {
+				return 0, false
+			}
+			j := i - start
+			if flags&atspiTextChanged == 0 && (n.Label != text[j].label || n.Value != text[j].value) {
+				flags |= atspiTextChanged
+			}
+			if flags&atspiBoundsChanged == 0 && atspiBoundsOf(n.Bounds) != rects[j] {
+				flags |= atspiBoundsChanged
+			}
+			if flags&atspiStateChanged == 0 && !states[j].matches(n) {
+				flags |= atspiStateChanged
+			}
+			if flags&atspiMetaChanged == 0 && (n.Role != prior.role || n.Min != prior.min || n.Max != prior.max) {
+				flags |= atspiMetaChanged
+			}
+		}
+		dirty[k] = flags
+		changed |= flags
+	}
+	return changed, true
+}
+
 func (a *atspiBridge) update(title string, bounds image.Rectangle, origin image.Point, nodes []AccessNode) {
 	if len(nodes) > 0 {
 		a.populated.Store(true)
 	}
 	old := a.tree.Load()
-	stable := old != nil && len(old.nodes) == len(nodes)+2
-	textChanged, boundsChanged, stateChanged, metadataChanged := false, false, false, false
+	size := len(nodes) + 2
+	rect := atspiBoundsOf(bounds)
+	stable := old != nil && len(old.nodes) == size
+	var dirtyBuf [64]atspiChange
+	var dirty []atspiChange
+	var changed atspiChange
 	if stable {
-		textChanged, boundsChanged = old.text[0].label != title, old.bounds[0] != bounds
+		chunks := (size + atspiChunkSize - 1) / atspiChunkSize
+		if chunks <= len(dirtyBuf) {
+			dirty = dirtyBuf[:chunks]
+		} else {
+			dirty = make([]atspiChange, chunks)
+		}
+		changed, stable = old.changes(title, rect, nodes, dirty)
+		if stable && old.origin == origin && changed == 0 {
+			return
+		}
+	}
+	t := new(atspiTree)
+	if stable {
+		// Share the immutable topology and replace only changed data.
+		*t = *old
+		if changed&atspiMetaChanged != 0 {
+			t.nodes = make([]atspiNodeMeta, size)
+			copy(t.nodes, old.nodes[:2])
+			for i := range nodes {
+				n := &nodes[i]
+				t.nodes[i+2] = atspiNodeMeta{n.ID, old.nodes[i+2].parent, n.Role, n.Min, n.Max}
+			}
+		}
+		if changed&atspiTextChanged != 0 {
+			t.text = old.text.updated(size, dirty, atspiTextChanged, func(dst []atspiNodeText, start int) {
+				if start == 0 {
+					dst[0], dst[1] = atspiNodeText{label: title}, atspiNodeText{label: title}
+				}
+				for i := max(start, 2); i < start+len(dst); i++ {
+					n := &nodes[i-2]
+					dst[i-start] = atspiNodeText{n.Label, n.Value}
+				}
+			})
+		}
+		if changed&atspiBoundsChanged != 0 {
+			t.bounds = old.bounds.updated(size, dirty, atspiBoundsChanged, func(dst []atspiBounds, start int) {
+				if start == 0 {
+					dst[0], dst[1] = rect, rect
+				}
+				for i := max(start, 2); i < start+len(dst); i++ {
+					dst[i-start] = atspiBoundsOf(nodes[i-2].Bounds)
+				}
+			})
+		}
+		if changed&atspiStateChanged != 0 {
+			t.states = old.states.updated(size, dirty, atspiStateChanged, func(dst []atspiNodeState, start int) {
+				for i := max(start, 2); i < start+len(dst); i++ {
+					dst[i-start].set(&nodes[i-2])
+				}
+			})
+		}
+	} else {
+		t.positions = make(map[uint64]int, size)
+		t.positions[0], t.positions[atspiWindow] = 0, 1
+		t.children = map[uint64][]uint64{0: {atspiWindow}}
+		t.index = make(map[uint64]int32, size)
+		t.index[0], t.index[atspiWindow] = -1, 0
+		t.nodes = make([]atspiNodeMeta, 2, size)
+		t.text.flat = make([]atspiNodeText, 2, size)
+		t.bounds.flat = make([]atspiBounds, 2, size)
+		t.states.flat = make([]atspiNodeState, 2, size)
+		t.nodes[0], t.nodes[1] = atspiNodeMeta{role: "application"}, atspiNodeMeta{id: atspiWindow, role: "window"}
+		t.text.flat[0], t.text.flat[1] = atspiNodeText{label: title}, atspiNodeText{label: title}
+		t.bounds.flat[0], t.bounds.flat[1] = rect, rect
 		for i := range nodes {
 			n := &nodes[i]
+			if _, duplicate := t.positions[n.ID]; duplicate {
+				continue
+			}
 			parent := n.Parent
 			if parent == 0 {
 				parent = atspiWindow
 			}
-			prior := &old.nodes[i+2]
-			if n.ID != prior.id || parent != prior.parent {
-				stable = false
-				break
-			}
-			textChanged = textChanged || n.Label != old.text[i+2].label || n.Value != old.text[i+2].value
-			boundsChanged = boundsChanged || n.Bounds != old.bounds[i+2]
-			stateChanged = stateChanged || atspiStateOf(*n) != old.states[i+2]
-			metadataChanged = metadataChanged || n.Role != prior.role || n.Min != prior.min || n.Max != prior.max
+			t.positions[n.ID] = len(t.nodes)
+			t.index[n.ID] = int32(len(t.children[parent]))
+			t.children[parent] = append(t.children[parent], n.ID)
+			t.nodes = append(t.nodes, atspiNodeMeta{n.ID, parent, n.Role, n.Min, n.Max})
+			t.text.flat = append(t.text.flat, atspiNodeText{n.Label, n.Value})
+			t.bounds.flat = append(t.bounds.flat, atspiBoundsOf(n.Bounds))
+			t.states.flat = append(t.states.flat, atspiNodeState{})
+			t.states.flat[len(t.states.flat)-1].set(n)
 		}
 	}
-	if stable && old.origin == origin && !textChanged && !boundsChanged && !stateChanged && !metadataChanged {
-		return
-	}
-	t := &atspiTree{origin: origin, localCoordinates: a.localCoordinates}
-	if stable {
-		// Published topology is immutable, so readers can share it across snapshots.
-		t.positions, t.children, t.index, t.order = old.positions, old.children, old.index, old.order
-	} else {
-		t.positions = map[uint64]int{0: 0, atspiWindow: 1}
-		t.children = map[uint64][]uint64{0: {atspiWindow}}
-		t.index = map[uint64]int32{0: -1, atspiWindow: 0}
-		t.order = make([]uint64, 2, len(nodes)+2)
-		t.order[1] = atspiWindow
-	}
-	if stable {
-		// Copy only changed columns; every published backing array stays immutable.
-		t.nodes, t.text, t.bounds, t.states = old.nodes, old.text, old.bounds, old.states
-		if metadataChanged {
-			t.nodes = make([]atspiNodeMeta, len(nodes)+2)
-			t.nodes[0], t.nodes[1] = atspiNodeMeta{role: "application"}, atspiNodeMeta{id: atspiWindow, role: "window"}
-		}
-		if textChanged {
-			t.text = make([]atspiNodeText, len(nodes)+2)
-			t.text[0], t.text[1] = atspiNodeText{label: title}, atspiNodeText{label: title}
-		}
-		if boundsChanged {
-			t.bounds = make([]image.Rectangle, len(nodes)+2)
-			t.bounds[0], t.bounds[1] = bounds, bounds
-		}
-		if stateChanged {
-			t.states = make([]atspiNodeState, len(nodes)+2)
-		}
-		for i := range nodes {
-			n := &nodes[i]
-			if metadataChanged {
-				parent := n.Parent
-				if parent == 0 {
-					parent = atspiWindow
-				}
-				t.nodes[i+2] = atspiNodeMeta{n.ID, parent, n.Role, n.Min, n.Max}
-			}
-			if textChanged {
-				t.text[i+2] = atspiNodeText{n.Label, n.Value}
-			}
-			if boundsChanged {
-				t.bounds[i+2] = n.Bounds
-			}
-			if stateChanged {
-				t.states[i+2] = atspiStateOf(*n)
-			}
-		}
-	} else {
-		t.nodes = make([]atspiNodeMeta, 2, len(nodes)+2)
-		t.text = make([]atspiNodeText, 2, len(nodes)+2)
-		t.bounds = make([]image.Rectangle, 2, len(nodes)+2)
-		t.states = make([]atspiNodeState, 2, len(nodes)+2)
-		t.nodes[0], t.nodes[1] = atspiNodeMeta{role: "application"}, atspiNodeMeta{id: atspiWindow, role: "window"}
-		t.text[0], t.text[1] = atspiNodeText{label: title}, atspiNodeText{label: title}
-		t.bounds[0], t.bounds[1] = bounds, bounds
-		for _, n := range nodes {
-			if n.ID == 0 || n.ID == atspiWindow {
-				continue
-			}
-			if n.Parent == 0 {
-				n.Parent = atspiWindow
-			}
-			if !stable {
-				if _, duplicate := t.positions[n.ID]; duplicate {
-					continue
-				}
-				t.positions[n.ID] = len(t.nodes)
-				t.order = append(t.order, n.ID)
-				t.index[n.ID] = int32(len(t.children[n.Parent]))
-				t.children[n.Parent] = append(t.children[n.Parent], n.ID)
-			}
-			t.nodes = append(t.nodes, atspiNodeMeta{n.ID, n.Parent, n.Role, n.Min, n.Max})
-			t.text = append(t.text, atspiNodeText{n.Label, n.Value})
-			t.bounds = append(t.bounds, n.Bounds)
-			t.states = append(t.states, atspiStateOf(n))
-		}
-	}
+	t.origin, t.localCoordinates = origin, a.localCoordinates
 	a.tree.Store(t)
 	if subscriptions := a.listeners.Load(); old == nil || subscriptions == nil || len(subscriptions.events) == 0 {
 		return
 	}
-	for _, id := range old.order {
-		n, _ := old.node(id)
-		if current, exists := t.node(id); !exists || current.Parent != n.Parent || atspiIndex(t, current) != atspiIndex(old, n) {
-			a.signal(n.Parent, "ChildrenChanged", "remove", atspiIndex(old, n), 0, a.ref(id))
+	a.signalChanges(old, t, stable, dirty)
+}
+
+func (a *atspiBridge) signalChanges(old, t *atspiTree, stable bool, dirty []atspiChange) {
+	if !stable {
+		for i := range old.nodes {
+			n := old.nodeAt(i)
+			if current, exists := t.node(n.ID); !exists || current.Parent != n.Parent || atspiIndex(t, current) != atspiIndex(old, n) {
+				a.signal(n.Parent, "ChildrenChanged", "remove", atspiIndex(old, n), 0, a.ref(n.ID))
+			}
 		}
 	}
-	for _, id := range t.order {
-		n, _ := t.node(id)
-		prior, exists := old.node(id)
-		if exists && n == prior && t.origin == old.origin && atspiIndex(t, n) == atspiIndex(old, prior) {
+	for i := range t.nodes {
+		if stable && t.origin == old.origin && dirty[i/atspiChunkSize] == 0 {
 			continue
 		}
-		if !exists || prior.Parent != n.Parent || atspiIndex(t, n) != atspiIndex(old, prior) {
-			a.signal(n.Parent, "ChildrenChanged", "add", atspiIndex(t, n), 0, a.ref(id))
+		n := t.nodeAt(i)
+		id := n.ID
+		var prior AccessNode
+		if stable {
+			prior = old.nodeAt(i)
+		} else {
+			var exists bool
+			prior, exists = old.node(id)
+			if !exists || prior.Parent != n.Parent || atspiIndex(t, n) != atspiIndex(old, prior) {
+				a.signal(n.Parent, "ChildrenChanged", "add", atspiIndex(t, n), 0, a.ref(id))
+			}
+			if !exists {
+				continue
+			}
 		}
-		if !exists {
+		if n == prior && t.origin == old.origin {
 			continue
 		}
 		if n.Label != prior.Label {
@@ -588,8 +733,12 @@ func (t *atspiTree) node(id uint64) (AccessNode, bool) {
 }
 
 func (t *atspiTree) nodeAt(index int) AccessNode {
-	m, text, state := t.nodes[index], t.text[index], t.states[index]
-	return AccessNode{ID: m.id, Parent: m.parent, Role: m.role, Label: text.label, Value: text.value, Bounds: t.bounds[index], Disabled: state.disabled, Focused: state.focused, Checked: state.checked, Selected: state.selected, Min: m.min, Max: m.max, Number: state.number, Caret: state.caret, SelectionStart: state.selectionStart, SelectionEnd: state.selectionEnd}
+	m, text, state := t.nodes[index], t.text.at(index), t.states.at(index)
+	return AccessNode{
+		ID: m.id, Parent: m.parent, Role: m.role, Label: text.label, Value: text.value, Bounds: t.bounds.at(index).rectangle(),
+		Disabled: state.disabled, Focused: state.focused, Checked: state.checked, Selected: state.selected,
+		Min: m.min, Max: m.max, Number: state.number, Caret: int(state.caret), SelectionStart: int(state.selectionStart), SelectionEnd: int(state.selectionEnd),
+	}
 }
 func atspiIndex(t *atspiTree, n AccessNode) int32 {
 	if index, ok := t.index[n.ID]; ok {
@@ -792,7 +941,7 @@ func (o atspiAccessible) GetInterfaces(m *dbusMessage) ([]string, *dbusError) {
 
 type atspiComponent struct{ a *atspiBridge }
 
-func atspiBounds(t *atspiTree, n AccessNode, coord uint32) (image.Rectangle, *dbusError) {
+func atspiComponentBounds(t *atspiTree, n AccessNode, coord uint32) (image.Rectangle, *dbusError) {
 	r := n.Bounds
 	switch coord {
 	case 0:
@@ -814,7 +963,7 @@ func (o atspiComponent) GetExtents(m *dbusMessage, coord uint32) (atspiRect, *db
 	if e != nil {
 		return atspiRect{}, e
 	}
-	r, e := atspiBounds(t, n, coord)
+	r, e := atspiComponentBounds(t, n, coord)
 	return atspiRect{int32(r.Min.X), int32(r.Min.Y), int32(r.Dx()), int32(r.Dy())}, e
 }
 func (o atspiComponent) GetPosition(m *dbusMessage, coord uint32) (int32, int32, *dbusError) {
@@ -840,7 +989,7 @@ func (o atspiComponent) GetAccessibleAtPoint(m *dbusMessage, x, y int32, coord u
 	if coord == 0 && t.localCoordinates {
 		return atspiNull(), nil
 	}
-	r, e := atspiBounds(t, n, coord)
+	r, e := atspiComponentBounds(t, n, coord)
 	if e != nil {
 		return atspiNull(), e
 	}
@@ -1327,10 +1476,9 @@ func (w *xWindow) refreshAccessibility() {
 	}
 	w.updateAccessOrigin()
 	t := a.current()
-	nodes := make([]AccessNode, 0, len(t.order)-2)
-	for _, id := range t.order[2:] {
-		n, _ := t.node(id)
-		nodes = append(nodes, n)
+	nodes := make([]AccessNode, len(t.nodes)-2)
+	for i := range nodes {
+		nodes[i] = t.nodeAt(i + 2)
 	}
 	w.SetAccessibility(nodes)
 }

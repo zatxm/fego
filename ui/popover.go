@@ -13,7 +13,7 @@ func (v *view) openPopover(owner, content *Element, onClose func()) {
 		v.closePopover()
 		v.closePopup()
 		v.popover = popover{owner: owner, content: content, trigger: v.focused, layout: true, onClose: onClose}
-		content.hidden = false
+		content.flags &^= flagHidden
 		content.attach(v)
 	}
 	v.host.Invalidate()
@@ -28,7 +28,7 @@ func (v *view) closePopover() {
 	v.popover = popover{}
 	v.forget(p.content)
 	v.invalidate(p.content, false)
-	p.content.hidden = true
+	p.content.flags |= flagHidden
 	p.content.attach(nil)
 	if p.onClose != nil {
 		p.onClose()

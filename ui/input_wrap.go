@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -117,12 +118,12 @@ func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLi
 	w := e.inputWrap
 	width = max(0, (width-2)*v.scale)
 	font *= v.scale
-	if w.text == e.text && w.width == width && w.font == font && w.bold == e.style.bold {
+	if w.text == e.text && w.width == width && w.font == font && w.bold == e.style.has(styleBold) {
 		return w.lines
 	}
 	oldText := w.text
-	sameStyle := w.width == width && w.font == font && w.bold == e.style.bold
-	w.text, w.width, w.font, w.bold = e.text, width, font, e.style.bold
+	sameStyle := w.width == width && w.font == font && w.bold == e.style.has(styleBold)
+	w.text, w.width, w.font, w.bold = e.text, width, font, e.style.has(styleBold)
 	if sameStyle && len(w.paragraphs) > 0 && oldText != "" && e.text != "" {
 		pLen := commonPrefixUTF8(oldText, e.text)
 		sLen := commonSuffixUTF8(oldText[pLen:], e.text[pLen:])
@@ -182,11 +183,29 @@ func (v *view) inputVisualLines(e *Element, width, font float32) []inputVisualLi
 					w.paragraphs = w.paragraphs[:oldParaCount+paraDelta]
 				}
 				copy(w.paragraphs[p0:p0+mParas], w.scratchParas)
-				return w.lines
+				return w.finishWrap()
 			}
 		}
 	}
 	w.lines, w.paragraphs = v.wrapParagraphText(e.text, 0, 0, width, font, w.bold, w.lines[:0], w.paragraphs[:0])
+	return w.finishWrap()
+}
+
+func (w *inputWrap) finishWrap() []inputVisualLine {
+	// A large paste can grow both the persistent index and the edit
+	// buffers. A full reflow can bypass the edit buffers entirely.
+	if cap(w.scratchLines) > max(64, 4*min(len(w.scratchLines), len(w.lines))) {
+		w.scratchLines = nil
+	}
+	if cap(w.scratchParas) > max(64, 4*min(len(w.scratchParas), len(w.paragraphs))) {
+		w.scratchParas = nil
+	}
+	if cap(w.lines) > max(64, 4*len(w.lines)) {
+		w.lines = slices.Clone(w.lines)
+	}
+	if cap(w.paragraphs) > max(64, 4*len(w.paragraphs)) {
+		w.paragraphs = slices.Clone(w.paragraphs)
+	}
 	return w.lines
 }
 
@@ -195,7 +214,7 @@ func inputVisualRow(lines []inputVisualLine, cursor int) int {
 }
 
 func (v *view) wrappedAdvance(e *Element, s string, font float32) float32 {
-	width, _ := v.text.Measure(s, font*v.scale, e.style.bold)
+	width, _ := v.text.Measure(s, font*v.scale, e.style.has(styleBold))
 	return width / v.scale
 }
 
@@ -219,6 +238,6 @@ func (v *view) paintWrappedInput(p *Painter, e *Element, inner Rect, font float3
 			right := v.wrappedAdvance(e, text[:runeByteOffset(text, b-line.rune)], font)
 			p.Rect(Rect{inner.X + x, y, right - x, lineH}, mix(v.theme.Surface, v.theme.Accent, .2))
 		}
-		p.Label(text, inner.X, y, font, ink, e.style.bold)
+		p.Label(text, inner.X, y, font, ink, e.style.has(styleBold))
 	}
 }

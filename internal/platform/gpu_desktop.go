@@ -74,6 +74,7 @@ type glPresenter struct {
 	ctx          glContext
 	gl           glAPI
 	program      uint32
+	vao          uint32
 	maxTexture   int32
 	unpackLength int32
 	size         image.Point
@@ -111,25 +112,29 @@ func newGLPresenter(ctx glContext) (*glPresenter, error) {
 		}
 	}
 	p := &glPresenter{ctx: ctx, gl: g}
+	if err := p.init(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *glPresenter) init() error {
+	g := &p.gl
 	g.getInteger(0x0d33, &p.maxTexture)
 	// The Linux presenter can copy the retained texture directly to the back
 	// buffer. Only a custom effect, or a driver without blits, needs a shader.
 	if g.blitFramebuffer == 0 {
 		if err := p.shader(""); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	var vao, texture uint32
-	g.genVertexArrays(1, &vao)
-	g.bindVertexArray(vao)
-	g.genTextures(1, &texture)
-	g.bindTexture(0x0de1, texture)
-	p.texture = texture
+	g.genTextures(1, &p.texture)
+	g.bindTexture(0x0de1, p.texture)
 	p.textureParameters()
 	if code := g.getError(); code != 0 {
-		return nil, fmt.Errorf("initialize OpenGL: %#x", code)
+		return fmt.Errorf("initialize OpenGL: %#x", code)
 	}
-	return p, nil
+	return nil
 }
 
 func (p *glPresenter) textureParameters() {
@@ -197,6 +202,15 @@ func (p *glPresenter) shader(source string) error {
 		g.deleteProgram(program)
 		return ErrGPUInactive
 	}
+	// Core profile draws need a VAO. Blits leave this binding untouched.
+	if p.vao == 0 {
+		g.genVertexArrays(1, &p.vao)
+		if p.vao == 0 {
+			g.deleteProgram(program)
+			return ErrGPUInactive
+		}
+		g.bindVertexArray(p.vao)
+	}
 	g.useProgram(program)
 	g.uniform1i(g.uniformLocation(program, "frameTexture"), 0)
 	p.custom = source != FrameFragmentDefault
@@ -219,6 +233,11 @@ func (p *glPresenter) setUnpackLength(length int32) {
 func (p *glPresenter) releaseScratch() {
 	if p.scratchSize != (image.Point{}) {
 		g := &p.gl
+		// Drop the framebuffer's reference to the old storage before resizing.
+		const draw = 0x8ca9 // GL_DRAW_FRAMEBUFFER
+		p.bindFramebuffer(draw, p.framebuffers[1])
+		g.framebufferTexture(draw, 0x8ce0, 0x0de1, 0, 0)
+		p.bindFramebuffer(draw, 0)
 		g.bindTexture(0x0de1, p.scratch)
 		g.textureImage(0x0de1, 0, 0x8058, 0, 0, 0, 0x1908, 0x1401, nil)
 		g.bindTexture(0x0de1, p.texture)
@@ -239,9 +258,13 @@ func (s *gpuState) scratchDeadline() time.Time {
 
 func (s *gpuState) trimScratch(now time.Time) {
 	if at := s.scratchDeadline(); !at.IsZero() && !now.Before(at) {
-		if p := s.renderer; p != nil && p.ctx.MakeCurrent() {
-			p.releaseScratch()
-		}
+		s.releaseScratch()
+	}
+}
+
+func (s *gpuState) releaseScratch() {
+	if p := s.renderer; p != nil && p.scratchSize != (image.Point{}) && p.ctx.MakeCurrent() {
+		p.releaseScratch()
 	}
 }
 
@@ -279,7 +302,7 @@ func (p *glPresenter) present(img *image.RGBA, damage []image.Rectangle) bool {
 	runtime.KeepAlive(img)
 	p.fullDamage = true
 	drawn := p.drawFrame()
-	p.damage, p.fullDamage = p.damage[:0], false
+	p.resetDamage()
 	return drawn && p.ctx.Swap()
 }
 
@@ -316,13 +339,25 @@ func (p *glPresenter) drawFrame() bool {
 // Beyond this many rects the display server gets one bounding rect.
 const maxSwapRects = 16
 
+// Keep small work buffers between frames, but drop transient damage bursts.
+func reuseDamage[T any](s []T, limit int) []T {
+	if cap(s) > limit {
+		return nil
+	}
+	return s[:0]
+}
+
+func (p *glPresenter) resetDamage() {
+	p.damage = reuseDamage(p.damage, 64)
+	p.swapRects = reuseDamage(p.swapRects, 4*maxSwapRects)
+	p.fullDamage = false
+}
+
 func (p *glPresenter) swap() bool {
 	damage := p.damage
-	p.damage = p.damage[:0]
-	full := p.fullDamage || p.custom
-	p.fullDamage = false
 	swapper, ok := p.ctx.(interface{ SwapDamage([]int32) bool })
-	if full || !ok || len(damage) == 0 {
+	if p.fullDamage || p.custom || !ok || len(damage) == 0 {
+		p.resetDamage()
 		return p.ctx.Swap()
 	}
 	if len(damage) > maxSwapRects {
@@ -336,6 +371,7 @@ func (p *glPresenter) swap() bool {
 		rects = append(rects, int32(r.Min.X), int32(p.size.Y-r.Max.Y), int32(r.Dx()), int32(r.Dy()))
 	}
 	p.swapRects = rects
+	p.resetDamage()
 	return swapper.SwapDamage(rects)
 }
 

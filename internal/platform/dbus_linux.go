@@ -196,14 +196,17 @@ func (e *dbusEncoder) value(v reflect.Value) {
 	case reflect.Slice, reflect.Map:
 		e.u32(0)
 		at := len(e.buf) - 4
-		elem := dbusSignatureOf(v.Type())[1]
+		elem := byte('{')
+		if v.Kind() == reflect.Slice {
+			elem = dbusSignatureOf(v.Type().Elem())[0]
+		}
 		e.align(dbusAlignment(elem))
 		start := len(e.buf)
 		if v.Kind() == reflect.Slice {
 			for i := range v.Len() {
 				e.value(v.Index(i))
 			}
-		} else {
+		} else if v.Len() > 0 {
 			keys := v.MapKeys()
 			sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
 			for _, k := range keys {
@@ -268,8 +271,8 @@ func dbusNextType(sig string) (string, string, error) {
 	}
 	switch sig[0] {
 	case 'a':
-		elem, rest, err := dbusNextType(sig[1:])
-		return "a" + elem, rest, err
+		_, rest, err := dbusNextType(sig[1:])
+		return sig[:len(sig)-len(rest)], rest, err
 	case '(', '{':
 		closing := byte(')')
 		if sig[0] == '{' {
@@ -451,53 +454,59 @@ func (d *dbusDecoder) value(sig string, depth int) (any, error) {
 	return nil, errDBusMessage
 }
 
+// Each header field is a (byte, variant) pair with a fixed value type.
+func (e *dbusEncoder) field(code byte, sig string) {
+	e.align(8)
+	e.buf = append(e.buf, code)
+	e.sig(sig)
+}
+
 func (m *dbusMessage) encode(serial uint32) []byte {
-	var body dbusEncoder
-	sig := ""
-	for _, v := range m.body {
-		rv := reflect.ValueOf(v)
-		sig += dbusSignatureOf(rv.Type())
-		body.value(rv)
-	}
-	type field struct {
-		code byte
-		v    any
-	}
-	fields := []field{}
+	e := dbusEncoder{buf: make([]byte, 16, 128+len(m.path)+len(m.iface)+len(m.member))}
+	e.buf[0], e.buf[1], e.buf[2], e.buf[3] = 'l', m.kind, m.flags, 1
+	binary.LittleEndian.PutUint32(e.buf[8:], serial)
 	if m.path != "" {
-		fields = append(fields, field{1, m.path})
+		e.field(1, "o")
+		e.str(string(m.path))
 	}
 	if m.iface != "" {
-		fields = append(fields, field{2, m.iface})
+		e.field(2, "s")
+		e.str(m.iface)
 	}
 	if m.member != "" {
-		fields = append(fields, field{3, m.member})
+		e.field(3, "s")
+		e.str(m.member)
 	}
 	if m.errName != "" {
-		fields = append(fields, field{4, m.errName})
+		e.field(4, "s")
+		e.str(m.errName)
 	}
 	if m.replySerial != 0 {
-		fields = append(fields, field{5, m.replySerial})
+		e.field(5, "u")
+		e.u32(m.replySerial)
 	}
 	if m.dest != "" {
-		fields = append(fields, field{6, m.dest})
+		e.field(6, "s")
+		e.str(m.dest)
 	}
-	if sig != "" {
-		fields = append(fields, field{8, dbusSignature(sig)})
+	if len(m.body) != 0 {
+		var sig strings.Builder
+		for _, v := range m.body {
+			sig.WriteString(dbusSignatureOf(reflect.TypeOf(v)))
+		}
+		e.field(8, "g")
+		e.sig(sig.String())
 	}
-	h := dbusEncoder{buf: []byte{'l', m.kind, m.flags, 1, 0, 0, 0, 0, 0, 0, 0, 0}}
-	binary.LittleEndian.PutUint32(h.buf[4:], uint32(len(body.buf)))
-	binary.LittleEndian.PutUint32(h.buf[8:], serial)
-	h.u32(0)
-	start := len(h.buf)
-	for _, f := range fields {
-		h.align(8)
-		h.buf = append(h.buf, f.code)
-		h.value(reflect.ValueOf(dbusMakeVariant(f.v)))
+	binary.LittleEndian.PutUint32(e.buf[12:], uint32(len(e.buf)-16))
+	// The body starts on an eight-byte boundary, so every type has the same
+	// alignment as it would in a separate buffer.
+	e.align(8)
+	start := len(e.buf)
+	for _, v := range m.body {
+		e.value(reflect.ValueOf(v))
 	}
-	binary.LittleEndian.PutUint32(h.buf[12:], uint32(len(h.buf)-start))
-	h.align(8)
-	return append(h.buf, body.buf...)
+	binary.LittleEndian.PutUint32(e.buf[4:], uint32(len(e.buf)-start))
+	return e.buf
 }
 
 func dbusReadMessage(r io.Reader) (*dbusMessage, error) {

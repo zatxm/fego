@@ -4,6 +4,7 @@
 package text
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -20,18 +21,19 @@ import (
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/gofont/goregular"
-	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
+	"golang.org/x/image/vector"
 	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	maxGlyphs      = 4096
-	maxGlyphBytes  = 8 << 20
-	maxLayouts     = 128
-	maxLayoutBytes = 96 << 10
-	maxFaces       = 32
+	maxGlyphs        = 4096
+	maxGlyphBytes    = 8 << 20
+	maxLayouts       = 128
+	maxLayoutBytes   = 96 << 10
+	maxClippedGlyphs = 512
+	maxMetrics       = 8
 )
 
 type source struct {
@@ -46,6 +48,11 @@ type faceKey struct {
 	size   fixed.Int26_6
 }
 
+type metricsEntry struct {
+	size fixed.Int26_6
+	base font.Metrics
+}
+
 type glyphKey struct {
 	source *source
 	size   fixed.Int26_6
@@ -53,11 +60,23 @@ type glyphKey struct {
 }
 
 type glyph struct {
-	mask       *image.Alpha
+	pix        []byte
+	minX, minY int16
+	maxX, maxY int16
 	advance    fixed.Int26_6
 	index      sfnt.GlyphIndex
 	rasterized bool
 	spriteSeen bool
+}
+
+func (s *System) glyphBounds(g *glyph) image.Rectangle {
+	if g.minX == g.maxX {
+		return s.wideBounds[g]
+	}
+	return image.Rectangle{
+		Min: image.Pt(int(g.minX), int(g.minY)),
+		Max: image.Pt(int(g.maxX), int(g.maxY)),
+	}
 }
 
 type coverageKey struct {
@@ -86,7 +105,7 @@ type layoutKey struct {
 }
 
 type positioned struct {
-	font uint32 // index into the layout system's regular, CJK or symbol faces
+	font uint8 // index into the layout system's regular, CJK or symbol faces
 	r    rune
 	x, y int64 // 1/64 pixel units; long documents must not overflow 26.6 positions.
 }
@@ -96,10 +115,22 @@ func (s *System) positionFonts() [5]*source {
 	return [5]*source{s.regular[0], s.regular[1], s.cjk[0], s.cjk[1], s.symbol}
 }
 
+func (s *System) fontSlot(src *source, weight int) uint8 {
+	switch src {
+	case s.regular[weight]:
+		return uint8(weight)
+	case s.cjk[weight]:
+		return uint8(2 + weight)
+	default:
+		return 4
+	}
+}
+
 type layout struct {
 	glyphs     []positioned
 	w, h       int64
 	minX, maxX int64
+	fitWidth   int64 // widest single-line prefix, or -1 when fitting must scan
 }
 
 // System owns read-only system font handles and bounded reusable caches.
@@ -107,6 +138,7 @@ type layout struct {
 type System struct {
 	mu            sync.Mutex
 	closed        bool
+	mono          bool
 	regular       [2]*source
 	cjk           [2]*source
 	cjkLoaded     [2]bool
@@ -114,10 +146,11 @@ type System struct {
 	symbolLoaded  bool
 	sources       []*source
 	buffer        sfnt.Buffer
-	faces         map[faceKey]font.Face
-	faceOrder     [maxFaces]faceKey
-	faceHead      int
+	metrics       [maxMetrics]metricsEntry
+	rast          vector.Rasterizer
+	rastMask      image.Alpha
 	glyphs        map[glyphKey]*glyph
+	wideBounds    map[*glyph]image.Rectangle // only for extreme custom font coordinates
 	glyphOrder    keyOrder[glyphKey]
 	glyphHead     int
 	asciiFace     faceKey
@@ -127,10 +160,10 @@ type System struct {
 	coverage      map[coverageKey]*source
 	coverageOrder keyOrder[coverageKey]
 	coverageHead  int
-	asciiSources  [2][128]*source
-	kerns         [512]kernEntry
+	asciiSources  [2][128]uint8 // font slot + 1, zero until resolved
+	kerns         *[256]kernEntry
 	layouts       map[layoutKey]*layout
-	layoutOrder   [maxLayouts]layoutKey
+	layoutOrder   []layoutKey
 	layoutHead    int
 	layoutBytes   int
 	numeric       layout
@@ -141,36 +174,45 @@ type System struct {
 	numericGlyphs [32]positioned
 	clippedGlyphs []positioned
 	ink           color.RGBA
-	inkTerms      [4]uint32
-	blend         [256]glyphBlend
+	blendInk      color.RGBA
+	blend         *[256]glyphBlend
 	blendEpoch    uint32
 	sprites       map[spriteKey][]byte
 	spriteOrder   []spriteKey
 	spriteBytes   int
 }
 
-var bundled = sync.OnceValue(func() [2]*sfnt.Font {
+var bundledRegular = sync.OnceValue(func() *sfnt.Font {
 	regular, err := sfnt.Parse(goregular.TTF)
 	if err != nil {
 		panic(err) // The embedded font is a compile-time dependency.
 	}
+	return regular
+})
+
+var bundledBold = sync.OnceValue(func() *sfnt.Font {
 	bold, err := sfnt.Parse(gobold.TTF)
 	if err != nil {
 		panic(err)
 	}
-	return [2]*sfnt.Font{regular, bold}
+	return bold
 })
+
+func bundledFont(weight int) *sfnt.Font {
+	if weight == 1 {
+		return bundledBold()
+	}
+	return bundledRegular()
+}
+
+func bundled() [2]*sfnt.Font {
+	return [2]*sfnt.Font{bundledRegular(), bundledBold()}
+}
 
 // New selects the system's sans-serif fonts. CJK and symbol fonts are opened
 // only when a label needs them. The bundled Go fonts work without system fonts.
 func New() *System {
-	s := &System{
-		faces:    make(map[faceKey]font.Face),
-		glyphs:   make(map[glyphKey]*glyph),
-		coverage: make(map[coverageKey]*source),
-		layouts:  make(map[layoutKey]*layout),
-	}
-	return s
+	return &System{}
 }
 
 // latin opens the system sans-serif font for a weight on first use; parsing
@@ -180,14 +222,18 @@ func (s *System) latin(weight int) *source {
 		return src
 	}
 	var src *source
-	if systemLatin != nil {
-		src = systemLatin(s, weight == 1)
-	}
-	if src == nil {
-		src = s.openCandidates(fontCandidates("latin", weight == 1))
-	}
-	if src == nil {
-		src = &source{font: bundled()[weight], name: "bundled Go"}
+	if s.mono {
+		src = monoFont(weight)
+	} else {
+		if systemLatin != nil {
+			src = systemLatin(s, weight == 1)
+		}
+		if src == nil {
+			src = s.openCandidates(fontCandidates("latin", weight == 1))
+		}
+		if src == nil {
+			src = &source{font: bundledFont(weight), name: "bundled Go"}
+		}
 	}
 	s.regular[weight] = src
 	return src
@@ -204,10 +250,11 @@ func (s *System) Close() error {
 		}
 	}
 	s.sources = nil
-	s.faces = nil
-	clear(s.faceOrder[:])
-	s.faceHead = 0
+	s.metrics = [maxMetrics]metricsEntry{}
+	s.rast = vector.Rasterizer{}
+	s.rastMask = image.Alpha{}
 	s.glyphs = nil
+	s.wideBounds = nil
 	clear(s.glyphOrder[:])
 	s.glyphHead = 0
 	s.glyphBytes = 0
@@ -218,20 +265,21 @@ func (s *System) Close() error {
 	clear(s.asciiGlyphs[:])
 	s.asciiFace = faceKey{}
 	s.layouts = nil
-	clear(s.layoutOrder[:])
+	s.layoutOrder = nil
 	s.layoutHead = 0
 	s.layoutBytes = 0
 	s.coverage = nil
 	clear(s.coverageOrder[:])
 	s.coverageHead = 0
-	s.asciiSources = [2][128]*source{}
-	s.kerns = [512]kernEntry{}
+	s.asciiSources = [2][128]uint8{}
+	s.kerns = nil
 	s.regular, s.cjk = [2]*source{}, [2]*source{}
 	s.symbol = nil
 	s.buffer = sfnt.Buffer{}
 	s.numeric = layout{}
 	clear(s.numericGlyphs[:])
 	s.clippedGlyphs = nil
+	s.blend = nil
 	s.closed = true
 	return errors.Join(errs...)
 }
@@ -296,9 +344,10 @@ func (s *System) EditBounds(before, after string, size float32, trimPrefix bool)
 			x := int((p.x + 63) >> 6)
 			left = min(left, int(p.x>>6))
 			right = max(right, x+g.advance.Ceil())
-			if g.mask != nil {
-				left = min(left, int(p.x>>6)+g.mask.Rect.Min.X)
-				right = max(right, x+g.mask.Rect.Max.X)
+			if g.pix != nil {
+				b := s.glyphBounds(g)
+				left = min(left, int(p.x>>6)+b.Min.X)
+				right = max(right, x+b.Max.X)
 			}
 		}
 	}
@@ -306,6 +355,51 @@ func (s *System) EditBounds(before, after string, size float32, trimPrefix bool)
 		left = 0
 	}
 	return left, right, true
+}
+
+func isASCII(text string) bool {
+	for i := range len(text) {
+		if text[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// QuickSpanString avoids the normalization buffer for plain CJK and
+// precomposed text. A partial span still needs the full NFC check.
+func isNFC(text string) bool {
+	return norm.NFC.QuickSpanString(text) == len(text) || norm.NFC.IsNormalString(text)
+}
+
+// linePen tracks the same advances and kerning for fitting and hit testing.
+type linePen struct {
+	x        int64
+	previous *source
+	index    sfnt.GlyphIndex
+	slot     uint8
+}
+
+func (s *System) advance(p *linePen, r rune, size fixed.Int26_6, weight int) {
+	switch r {
+	case '\r':
+		return
+	case '\t':
+		space := s.glyph(glyphKey{s.latin(weight), size, ' '}).advance
+		if step := int64(space) * 4; step > 0 {
+			p.x = (p.x/step + 1) * step
+		}
+		p.previous = nil
+		return
+	}
+	src, g := s.selectedGlyph(r, size, weight)
+	if p.previous == src {
+		p.x += int64(s.kern(src, p.slot, size, p.index, g.index))
+	} else {
+		p.slot = s.fontSlot(src, weight)
+	}
+	p.x += int64(g.advance)
+	p.previous, p.index = src, g.index
 }
 
 // Hit returns a rune offset at the nearest grapheme boundary of a single line.
@@ -320,41 +414,39 @@ func (s *System) Hit(text string, size float32, bold bool, x float32) int {
 	if s.closed {
 		return 0
 	}
-	var it norm.Iter
-	it.InitString(norm.NFC, text)
-	position := int64(0)
-	offset, byteOffset := 0, 0
-	var previous *source
-	var previousIndex sfnt.GlyphIndex
 	weight := 0
 	if bold {
 		weight = 1
 	}
+	var pen linePen
+	offset := 0
+	// Each ASCII byte is a whole NFC segment unless the next rune can
+	// combine with it. Look ahead one byte so early hits stay cheap.
+	for offset < len(text) && text[offset] < utf8.RuneSelf {
+		if offset+1 < len(text) && text[offset+1] >= utf8.RuneSelf {
+			break
+		}
+		before := pen.x
+		s.advance(&pen, rune(text[offset]), q, weight)
+		if float64(x)*64 < float64(before+pen.x)/2 {
+			return offset
+		}
+		offset++
+	}
+	if offset == len(text) {
+		return offset
+	}
+	text = text[offset:]
+	var it norm.Iter
+	it.InitString(norm.NFC, text)
+	byteOffset := 0
 	for !it.Done() {
 		segment := it.Next()
-		before := position
+		before := pen.x
 		for _, r := range string(segment) {
-			if r == '\r' {
-				continue
-			}
-			if r == '\t' {
-				space := s.glyph(glyphKey{s.latin(weight), q, ' '}).advance
-				if step := int64(space) * 4; step > 0 {
-					position = (position/step + 1) * step
-				}
-				previous = nil
-				continue
-			}
-			src := s.selectSource(r, bold)
-			g := s.glyph(glyphKey{src, q, r})
-			if previous == src {
-				kern, _ := src.font.Kern(&s.buffer, previousIndex, g.index, q, font.HintingFull)
-				position += int64(kern)
-			}
-			position += int64(g.advance)
-			previous, previousIndex = src, g.index
+			s.advance(&pen, r, q, weight)
 		}
-		if float64(x)*64 < float64(before+position)/2 {
+		if float64(x)*64 < float64(before+pen.x)/2 {
 			return offset
 		}
 		end := it.Pos()
@@ -376,94 +468,63 @@ func (s *System) FitWidth(text string, size float32, bold bool, maxWidth float32
 	if s.closed {
 		return 0
 	}
+	// Wrapping often measures the same spans at a new width. The widest
+	// prefix accounts for negative kerning that can shorten the final span.
+	if l := s.layouts[layoutKey{text, q, bold}]; l != nil && l.fitWidth >= 0 && float32(l.fitWidth)/64 <= maxWidth {
+		return len(text)
+	}
 	weight := 0
 	if bold {
 		weight = 1
 	}
-	if norm.NFC.IsNormalString(text) {
-		x := int64(0)
-		var previous *source
-		var prevIndex sfnt.GlyphIndex
+	var pen linePen
+	if isASCII(text) || isNFC(text) {
 		for pos, r := range text {
 			switch r {
-			case '\r':
-				continue
 			case '\n', '\u2028', '\u2029':
 				return pos
-			case '\t':
-				space := s.glyph(glyphKey{s.latin(weight), q, ' '}).advance
-				nextX := x
-				if step := int64(space) * 4; step > 0 {
-					nextX = (x/step + 1) * step
-				}
-				if float32(nextX)/64 > maxWidth {
-					return pos
-				}
-				x = nextX
-				previous = nil
-				continue
 			}
-			src := s.selectSource(r, bold)
-			g := s.glyph(glyphKey{src, q, r})
-			nextX := x
-			if previous == src {
-				nextX += int64(s.kern(src, q, prevIndex, g.index))
-			}
-			nextX += int64(g.advance)
-			if float32(nextX)/64 > maxWidth {
+			s.advance(&pen, r, q, weight)
+			if float32(pen.x)/64 > maxWidth {
 				return pos
 			}
-			x = nextX
-			previous, prevIndex = src, g.index
 		}
 		return len(text)
 	}
 	var it norm.Iter
 	it.InitString(norm.NFC, text)
-	x := int64(0)
 	byteOffset := 0
-	var previous *source
-	var prevIndex sfnt.GlyphIndex
 	for !it.Done() {
 		segment := it.Next()
-		nextX := x
-		segPrev, segPrevIdx := previous, prevIndex
 		for _, r := range string(segment) {
 			switch r {
-			case '\r':
-				continue
 			case '\n', '\u2028', '\u2029':
 				return byteOffset
-			case '\t':
-				space := s.glyph(glyphKey{s.latin(weight), q, ' '}).advance
-				if step := int64(space) * 4; step > 0 {
-					nextX = (nextX/step + 1) * step
-				}
-				segPrev = nil
-				continue
 			}
-			src := s.selectSource(r, bold)
-			g := s.glyph(glyphKey{src, q, r})
-			if segPrev == src {
-				nextX += int64(s.kern(src, q, segPrevIdx, g.index))
-			}
-			nextX += int64(g.advance)
-			segPrev, segPrevIdx = src, g.index
+			s.advance(&pen, r, q, weight)
 		}
-		if float32(nextX)/64 > maxWidth {
+		if float32(pen.x)/64 > maxWidth {
 			return byteOffset
 		}
-		x = nextX
-		previous, prevIndex = segPrev, segPrevIdx
 		byteOffset = it.Pos()
 	}
 	return len(text)
 }
 
 // LineHeight is the stable baseline step for separately painted input rows.
-// It leaves room for common Latin/CJK faces without loading fallback fonts.
-func (s *System) LineHeight(size float32, bold bool) float32 {
-	_, height := s.Measure("Ag", size, bold)
+// It leaves room for common Latin/CJK faces without loading fallback or bold fonts.
+func (s *System) LineHeight(size float32, _ bool) float32 {
+	q := fontSize(size)
+	if q == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	base := s.lineMetrics(q)
+	height := float32(max(base.Height, base.Ascent+base.Descent)) / 64
 	if height == 0 {
 		return 0
 	}
@@ -517,20 +578,26 @@ func (s *System) DrawStyled(dst *image.RGBA, clip image.Rectangle, text string, 
 			continue
 		}
 		key := glyphKey{fonts[p.font], q, p.r}
-		g := s.glyph(key)
+		var g *glyph
+		if uint32(p.r) < utf8.RuneSelf && s.asciiFace == (faceKey{key.source, q}) {
+			g = s.asciiGlyphs[p.r]
+		}
+		if g == nil {
+			g = s.glyph(key)
+		}
 		if !g.rasterized {
 			s.rasterize(key, g)
 		}
-		if g.mask == nil {
+		if g.pix == nil {
 			continue
 		}
-		r := g.mask.Rect.Add(image.Pt(int(math.Round(float64(gx))), int(math.Round(float64(gy)))))
+		r := s.glyphBounds(g).Add(image.Pt(int(math.Round(float64(gx))), int(math.Round(float64(gy)))))
 		if italic {
 			for row := max(r.Min.Y, clip.Min.Y); row < min(r.Max.Y, clip.Max.Y); row++ {
 				dx := int(math.Round((float64(gy) - float64(row)) * 0.20))
 				band := image.Rect(r.Min.X+dx, row, r.Max.X+dx, row+1).Intersect(clip)
 				if !band.Empty() {
-					s.drawGlyph(dst, band, g.mask, image.Pt(band.Min.X-dx-r.Min.X, row-r.Min.Y).Add(g.mask.Rect.Min))
+					s.drawGlyph(dst, band, g.pix, r.Dx(), image.Pt(band.Min.X-dx-r.Min.X, row-r.Min.Y))
 				}
 			}
 			continue
@@ -542,69 +609,134 @@ func (s *System) DrawStyled(dst *image.RGBA, clip image.Rectangle, text string, 
 		if r.In(solid) && !r.Overlaps(drawn) {
 			s.copySprite(dst, r, g, under)
 		} else {
-			s.drawGlyph(dst, visible, g.mask, visible.Min.Sub(r.Min).Add(g.mask.Rect.Min))
+			s.drawGlyph(dst, visible, g.pix, r.Dx(), visible.Min.Sub(r.Min))
 		}
 		drawn = drawn.Union(r)
 	}
 }
 
-// glyphBlend holds the terms of image/draw's glyph "over" blend that depend
-// only on the mask byte for the current ink. Entries are filled on first use
-// and invalidated by bumping blendEpoch, so changing ink costs nothing.
+// glyphBlend caches the terms of image/draw's glyph "over" blend for one
+// mask byte and the most recent translucent ink. Opaque draws leave it intact.
 type glyphBlend struct{ a, r, g, b, alpha, epoch uint32 }
 
 func (s *System) setInk(ink color.RGBA) {
-	if ink == s.ink && s.blendEpoch != 0 {
+	s.ink = ink
+	if ink.A == 255 || ink == s.blendInk && s.blendEpoch != 0 {
 		return
 	}
-	s.ink = ink
-	sr, sg, sb, sa := ink.RGBA()
-	s.inkTerms = [4]uint32{sr, sg, sb, sa}
+	s.blendInk = ink
 	if s.blendEpoch++; s.blendEpoch == 0 {
-		clear(s.blend[:])
+		if s.blend != nil {
+			clear(s.blend[:])
+		}
 		s.blendEpoch = 1
 	}
 }
 
 func (s *System) fillBlend(t *glyphBlend, v uint8) {
 	const m = 1<<16 - 1
-	ma := uint32(v) * 0x101
-	sr, sg, sb, sa := s.inkTerms[0], s.inkTerms[1], s.inkTerms[2], s.inkTerms[3]
-	*t = glyphBlend{(m - sa*ma/m) * 0x101, sr * ma, sg * ma, sb * ma, sa * ma, s.blendEpoch}
+	ink := s.blendInk
+	// Both the mask and the source channels expand from 8 to 16 bits.
+	ma := uint32(v) * 0x101 * 0x101
+	alpha := uint32(ink.A) * ma
+	// Include blendChannel's +1 in the cached source terms.
+	*t = glyphBlend{
+		a: (m - alpha/m) * 0x101, alpha: alpha + 1, epoch: s.blendEpoch,
+		r: uint32(ink.R)*ma + 1, g: uint32(ink.G)*ma + 1, b: uint32(ink.B)*ma + 1,
+	}
+}
+
+// blendChannel returns uint8(n / 65535 >> 8) for x = n + 1.
+// At each threshold n = k*65535*256 (1 <= k <= 256), x>>16 is
+// k*256-1, so the sum reaches k<<24 exactly, wrapping at k = 256.
+func blendChannel(x uint32) uint8 {
+	return uint8((x + (x >> 16)) >> 24)
+}
+
+func rgba32(c color.RGBA) uint32 {
+	return uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | uint32(c.A)<<24
+}
+
+const channelMask uint64 = 0x00ff00ff00ff00ff
+
+// Spread the RGBA bytes into four 16-bit lanes (R, B, G, A).
+func spreadRGBA(p uint32) uint64 {
+	return (uint64(p) | uint64(p)<<24) & channelMask
+}
+
+func blendOpaque(dst uint32, src uint64, v byte) uint32 {
+	// For opaque ink, draw.DrawMask yields floor(n*257/(255*256)) per
+	// channel, including destination alpha, where n = d*(255-v) + c*v.
+	// This equals floor((n + floor(n/256))/255). No lane can overflow:
+	// n <= 65025, and after the first addition it is at most 65279.
+	n := spreadRGBA(dst)*uint64(255-v) + src*uint64(v)
+	n += (n >> 8) & channelMask
+	// Exact division by 255: (x + 1 + (x >> 8)) >> 8 for x <= 65279.
+	n += 0x0001000100010001 + ((n >> 8) & channelMask)
+	n &^= channelMask
+	return uint32(n>>8) | uint32(n>>32)
 }
 
 // drawGlyph matches draw.DrawMask(dst, r, image.NewUniform(ink), mask, mp,
-// draw.Over) byte for byte. Full coverage with opaque ink reduces to the ink.
-func (s *System) drawGlyph(dst *image.RGBA, r image.Rectangle, mask *image.Alpha, mp image.Point) {
-	const m = 1<<16 - 1
-	opaque := s.ink.A == 255
-	solid := [4]byte{s.ink.R, s.ink.G, s.ink.B, s.ink.A}
+// draw.Over) byte for byte.
+func (s *System) drawGlyph(dst *image.RGBA, r image.Rectangle, pix []byte, stride int, mp image.Point) {
+	if s.ink.A != 255 {
+		s.drawTranslucentGlyph(dst, r, pix, stride, mp)
+		return
+	}
+	solid := rgba32(s.ink)
+	src := spreadRGBA(solid)
 	w := r.Dx()
 	i0 := dst.PixOffset(r.Min.X, r.Min.Y)
-	mi0 := mask.PixOffset(mp.X, mp.Y)
+	mi0 := mp.Y*stride + mp.X
 	for range r.Dy() {
 		row := dst.Pix[i0 : i0+4*w : i0+4*w]
-		coverage := mask.Pix[mi0 : mi0+w : mi0+w]
+		coverage := pix[mi0 : mi0+w : mi0+w]
 		for x, v := range coverage {
 			if v == 0 {
 				continue
 			}
 			d := row[4*x : 4*x+4 : 4*x+4]
-			if v == 255 && opaque {
-				copy(d, solid[:])
+			if v == 255 {
+				binary.LittleEndian.PutUint32(d, solid)
 				continue
 			}
-			t := &s.blend[v]
-			if t.epoch != s.blendEpoch {
-				s.fillBlend(t, v)
-			}
-			d[0] = uint8((uint32(d[0])*t.a + t.r) / m >> 8)
-			d[1] = uint8((uint32(d[1])*t.a + t.g) / m >> 8)
-			d[2] = uint8((uint32(d[2])*t.a + t.b) / m >> 8)
-			d[3] = uint8((uint32(d[3])*t.a + t.alpha) / m >> 8)
+			binary.LittleEndian.PutUint32(d, blendOpaque(binary.LittleEndian.Uint32(d), src, v))
 		}
 		i0 += dst.Stride
-		mi0 += mask.Stride
+		mi0 += stride
+	}
+}
+
+func (s *System) drawTranslucentGlyph(dst *image.RGBA, r image.Rectangle, pix []byte, stride int, mp image.Point) {
+	blend, epoch := s.blend, s.blendEpoch
+	w := r.Dx()
+	i0 := dst.PixOffset(r.Min.X, r.Min.Y)
+	mi0 := mp.Y*stride + mp.X
+	for range r.Dy() {
+		row := dst.Pix[i0 : i0+4*w : i0+4*w]
+		coverage := pix[mi0 : mi0+w : mi0+w]
+		for x, v := range coverage {
+			if v == 0 {
+				continue
+			}
+			d := row[4*x : 4*x+4 : 4*x+4]
+			if blend == nil {
+				blend = new([256]glyphBlend)
+				s.blend = blend
+			}
+			t := &blend[v]
+			if t.epoch != epoch {
+				s.fillBlend(t, v)
+			}
+			a := t.a
+			d[0] = blendChannel(uint32(d[0])*a + t.r)
+			d[1] = blendChannel(uint32(d[1])*a + t.g)
+			d[2] = blendChannel(uint32(d[2])*a + t.b)
+			d[3] = blendChannel(uint32(d[3])*a + t.alpha)
+		}
+		i0 += dst.Stride
+		mi0 += stride
 	}
 }
 
@@ -624,16 +756,21 @@ func (s *System) copySprite(dst *image.RGBA, r image.Rectangle, g *glyph, under 
 		// One-off glyphs and masks larger than the cache need no RGBA copy.
 		if !g.spriteSeen || 4*w*h > maxSpriteBytes {
 			g.spriteSeen = true
-			s.drawGlyph(dst, r, g.mask, g.mask.Rect.Min)
+			s.drawGlyph(dst, r, g.pix, w, image.Point{})
 			return
 		}
 		pix = make([]byte, 4*w*h)
-		bg := [4]byte{under.R, under.G, under.B, under.A}
-		for i := 0; i < len(pix); i += 4 {
-			copy(pix[i:i+4], bg[:])
+		bg := rgba32(under)
+		pair := uint64(bg) | uint64(bg)<<32
+		i := 0
+		for ; i+8 <= len(pix); i += 8 {
+			binary.LittleEndian.PutUint64(pix[i:], pair)
+		}
+		if i < len(pix) {
+			binary.LittleEndian.PutUint32(pix[i:], bg)
 		}
 		sprite := image.RGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
-		s.drawGlyph(&sprite, sprite.Rect, g.mask, g.mask.Rect.Min)
+		s.drawGlyph(&sprite, sprite.Rect, g.pix, w, image.Point{})
 		if s.spriteBytes+len(pix) > maxSpriteBytes {
 			s.evictSpritesFor(len(pix))
 		}
@@ -667,7 +804,11 @@ func (s *System) evictSpritesFor(needed int) {
 		}
 	}
 	clear(s.spriteOrder)
-	s.spriteOrder = s.spriteOrder[:0]
+	if cap(s.spriteOrder) > 64 {
+		s.spriteOrder = nil
+	} else {
+		s.spriteOrder = s.spriteOrder[:0]
+	}
 	s.spriteBytes = 0
 }
 
@@ -699,21 +840,18 @@ func fontSize(size float32) fixed.Int26_6 {
 	return max(1, fixed.Int26_6(math.Round(float64(size)*64)))
 }
 
-func (s *System) face(key faceKey) font.Face {
-	if f := s.faces[key]; f != nil {
-		return f
+// All lines share the regular Latin baseline, so only the size varies.
+func (s *System) lineMetrics(size fixed.Int26_6) font.Metrics {
+	e := &s.metrics[size.Round()%len(s.metrics)]
+	if e.size != size {
+		src := s.latin(0)
+		base, err := src.font.Metrics(&s.buffer, size, font.HintingFull)
+		if err != nil {
+			base = font.Metrics{}
+		}
+		*e = metricsEntry{size, base}
 	}
-	if len(s.faces) >= maxFaces {
-		old := s.faceOrder[s.faceHead]
-		delete(s.faces, old)
-	}
-	f, _ := opentype.NewFace(key.source.font, &opentype.FaceOptions{
-		Size: float64(key.size) / 64, DPI: 72, Hinting: font.HintingFull,
-	})
-	s.faces[key] = f
-	s.faceOrder[s.faceHead] = key
-	s.faceHead = (s.faceHead + 1) % maxFaces
-	return f
+	return e.base
 }
 
 func (s *System) evictOneGlyph(skip glyphKey) bool {
@@ -735,9 +873,8 @@ func (s *System) evictOneGlyph(skip glyphKey) bool {
 	s.glyphHead = next
 	g := s.glyphs[k]
 	delete(s.glyphs, k)
-	if g.mask != nil {
-		s.glyphBytes -= len(g.mask.Pix)
-	}
+	delete(s.wideBounds, g)
+	s.glyphBytes -= len(g.pix)
 	if k.r >= 0 && k.r < 128 && s.asciiFace == (faceKey{k.source, k.size}) && s.asciiGlyphs[k.r] == g {
 		s.asciiGlyphs[k.r] = nil
 	}
@@ -767,11 +904,14 @@ func (s *System) glyph(key glyphKey) *glyph {
 	if len(s.glyphs) >= maxGlyphs {
 		s.evictOneGlyph(glyphKey{})
 	}
-	index, _ := key.source.font.GlyphIndex(&s.buffer, key.r)
-	advance, _ := key.source.font.GlyphAdvance(&s.buffer, index, key.size, font.HintingFull)
-	g := &glyph{index: index, advance: advance}
+	index, indexErr := key.source.font.GlyphIndex(&s.buffer, key.r)
+	advance, advanceErr := key.source.font.GlyphAdvance(&s.buffer, index, key.size, font.HintingFull)
+	g := &glyph{index: index, advance: advance, rasterized: indexErr != nil || advanceErr != nil}
 	slot := (s.glyphHead + len(s.glyphs)) % maxGlyphs
 	*s.glyphOrder.slot(slot) = key
+	if s.glyphs == nil {
+		s.glyphs = make(map[glyphKey]*glyph)
+	}
 	s.glyphs[key] = g
 	if ascii {
 		s.asciiGlyphs[key.r] = g
@@ -779,13 +919,47 @@ func (s *System) glyph(key glyphKey) *glyph {
 	return g
 }
 
+// Repeated ASCII runs usually hit both caches for the current Latin face.
+func (s *System) selectedGlyph(r rune, size fixed.Int26_6, weight int) (*source, *glyph) {
+	if uint32(r) < utf8.RuneSelf && s.asciiSources[weight][r] == uint8(weight+1) {
+		src := s.regular[weight]
+		if s.asciiFace == (faceKey{src, size}) {
+			if g := s.asciiGlyphs[r]; g != nil {
+				return src, g
+			}
+		}
+		return src, s.glyph(glyphKey{src, size, r})
+	}
+	src := s.selectSource(r, weight == 1)
+	return src, s.glyph(glyphKey{src, size, r})
+}
+
 func (s *System) rasterize(key glyphKey, g *glyph) {
-	r, mask, at, _, _ := s.face(faceKey{key.source, key.size}).Glyph(fixed.Point26_6{}, key.r)
 	g.rasterized = true
-	if mask == nil || r.Empty() {
+	segments, err := key.source.font.LoadGlyph(&s.buffer, g.index, key.size, nil)
+	if err != nil {
 		return
 	}
-	n := r.Dx() * r.Dy()
+	// Match opentype.Face.Glyph at dot (0, 0). Keep the bias in 26.6
+	// until after adding it to each point, including negative bearings.
+	b := segments.Bounds()
+	minX, minY := b.Min.X.Floor(), b.Min.Y.Floor()
+	maxX, maxY := b.Max.X.Ceil(), b.Max.Y.Ceil()
+	w, h := maxX-minX, maxY-minY
+	if w <= 0 || h <= 0 || w > math.MaxInt/h {
+		return
+	}
+	if minX < math.MinInt16 || minY < math.MinInt16 || maxX > math.MaxInt16 || maxY > math.MaxInt16 {
+		// Zero width marks a non-empty glyph whose bounds cannot be packed.
+		if s.wideBounds == nil {
+			s.wideBounds = make(map[*glyph]image.Rectangle)
+		}
+		s.wideBounds[g] = image.Rect(minX, minY, maxX, maxY)
+	} else {
+		g.minX, g.minY = int16(minX), int16(minY)
+		g.maxX, g.maxY = int16(maxX), int16(maxY)
+	}
+	n := w * h
 	if s.glyphBytes+n > maxGlyphBytes {
 		evicted := false
 		for s.glyphBytes+n > maxGlyphBytes {
@@ -802,29 +976,49 @@ func (s *System) rasterize(key glyphKey, g *glyph) {
 			clear(s.asciiGlyphs[:])
 		}
 	}
-	if n <= 4096 {
+	if n <= 1024 {
 		if len(s.maskSlab) < n {
-			// Small labels rarely fill a large slab. Use larger batches for
-			// high-DPI glyphs to bound the unused tail of each slab.
-			slabSize := 8 << 10
-			if n > 1024 {
-				slabSize = 32 << 10
-			}
-			s.maskSlab = make([]byte, slabSize)
+			s.maskSlab = make([]byte, 4<<10)
 		}
-		pix := s.maskSlab[:n:n]
+		g.pix = s.maskSlab[:n:n]
 		s.maskSlab = s.maskSlab[n:]
-		g.mask = &image.Alpha{Pix: pix, Stride: r.Dx(), Rect: r}
 	} else {
-		g.mask = image.NewAlpha(r)
+		g.pix = make([]byte, n)
 	}
-	draw.Draw(g.mask, g.mask.Bounds(), mask, at, draw.Src)
-	if lut := glyphContrast(key.size); lut != nil {
-		for i, v := range g.mask.Pix {
-			g.mask.Pix[i] = lut[v]
+	biasX, biasY := -fixed.Int26_6(minX<<6), -fixed.Int26_6(minY<<6)
+	s.rast.Reset(w, h)
+	s.rast.DrawOp = draw.Src
+	for _, seg := range segments {
+		x := float32(seg.Args[0].X+biasX) / 64
+		y := float32(seg.Args[0].Y+biasY) / 64
+		switch seg.Op {
+		case sfnt.SegmentOpMoveTo:
+			s.rast.MoveTo(x, y)
+		case sfnt.SegmentOpLineTo:
+			s.rast.LineTo(x, y)
+		case sfnt.SegmentOpQuadTo:
+			s.rast.QuadTo(x, y,
+				float32(seg.Args[1].X+biasX)/64, float32(seg.Args[1].Y+biasY)/64)
+		case sfnt.SegmentOpCubeTo:
+			s.rast.CubeTo(x, y,
+				float32(seg.Args[1].X+biasX)/64, float32(seg.Args[1].Y+biasY)/64,
+				float32(seg.Args[2].X+biasX)/64, float32(seg.Args[2].Y+biasY)/64)
 		}
 	}
-	s.glyphBytes += len(g.mask.Pix)
+	// The zero-based bounds select vector's direct alpha output path.
+	// Reuse only the image header, leaving ownership of the pixels to g.
+	s.rastMask = image.Alpha{Pix: g.pix, Stride: w, Rect: s.rast.Bounds()}
+	s.rast.Draw(&s.rastMask, s.rastMask.Rect, image.Opaque, image.Point{})
+	s.rastMask.Pix = nil
+	if n > 2048 {
+		s.rast = vector.Rasterizer{}
+	}
+	if lut := glyphContrast(key.size); lut != nil {
+		for i, v := range g.pix {
+			g.pix[i] = lut[v]
+		}
+	}
+	s.glyphBytes += n
 }
 
 const (
@@ -881,7 +1075,9 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 	}
 	// NFC makes decomposed Latin accents use the same glyph as precomposed text.
 	normal := text
-	if !numeric && !norm.NFC.IsNormalString(normal) {
+	ascii := numeric || isASCII(text)
+	singleLineNFC := ascii || isNFC(normal)
+	if !singleLineNFC {
 		normal = norm.NFC.String(normal)
 	}
 	weight := 0
@@ -890,7 +1086,7 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 	}
 	// Adjacent canvas cells and styled spans may be drawn in separate calls.
 	// Their alphabet and weight must not move the baseline or the next row.
-	base := s.face(faceKey{s.latin(0), size}).Metrics()
+	base := s.lineMetrics(size)
 	lineHeight := int64(max(base.Height, base.Ascent+base.Descent))
 	var l *layout
 	var cache bool
@@ -898,23 +1094,26 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 		s.numeric = layout{glyphs: s.numericGlyphs[:0]}
 		l = &s.numeric
 	} else {
-		l, cache = s.layoutStorage(text, utf8.RuneCountInString(normal))
+		count := len(normal)
+		if !ascii {
+			count = utf8.RuneCountInString(normal)
+		}
+		l, cache = s.layoutStorage(text, count)
 		if !cache {
 			l = &layout{}
 			if viewport != nil {
-				// Keep a small scratch buffer; larger visible ranges use temporary storage.
-				if s.clippedGlyphs == nil {
+				if s.clippedGlyphs == nil || cap(s.clippedGlyphs) > maxClippedGlyphs {
 					s.clippedGlyphs = make([]positioned, 0, 128)
 				}
-				l.glyphs = s.clippedGlyphs
+				l.glyphs = s.clippedGlyphs[:0]
 			}
 		}
 	}
 	// Oversized text still needs all metrics, but only visible glyphs need placement.
 	storeAll := numeric || cache
-	x, top := int64(0), int64(0)
+	var x, top, widestPrefix int64
 	var previous *source
-	var slot uint32
+	var slot uint8
 	var prevIndex sfnt.GlyphIndex
 	baseline := int64(base.Ascent)
 	finishLine := func() {
@@ -925,10 +1124,12 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 		previous = nil
 	}
 	for _, r := range normal {
+		widestPrefix = max(widestPrefix, x)
 		switch r {
 		case '\r':
 			continue
 		case '\n', '\u2028', '\u2029':
+			singleLineNFC = false
 			finishLine()
 			continue
 		case '\t':
@@ -939,19 +1140,11 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 			previous = nil
 			continue
 		}
-		src := s.selectSource(r, bold)
-		g := s.glyph(glyphKey{src, size, r})
+		src, g := s.selectedGlyph(r, size, weight)
 		if previous == src {
-			x += int64(s.kern(src, size, prevIndex, g.index))
+			x += int64(s.kern(src, slot, size, prevIndex, g.index))
 		} else {
-			switch src {
-			case s.regular[weight]:
-				slot = uint32(weight)
-			case s.cjk[weight]:
-				slot = uint32(2 + weight)
-			default:
-				slot = 4
-			}
+			slot = s.fontSlot(src, weight)
 		}
 		keep := storeAll
 		if !keep && viewport != nil {
@@ -974,10 +1167,27 @@ func (s *System) layout(text string, size fixed.Int26_6, bold bool, viewport *gl
 		return l
 	}
 	if cache {
+		if singleLineNFC {
+			l.fitWidth = max(widestPrefix, l.w)
+		} else {
+			l.fitWidth = -1
+		}
 		key.text = strings.Clone(text)
-		s.layoutOrder[(s.layoutHead+len(s.layouts))%maxLayouts] = key
+		tail := (s.layoutHead + len(s.layouts)) % maxLayouts
+		if tail == len(s.layoutOrder) {
+			order := make([]layoutKey, min(maxLayouts, max(8, 2*tail)))
+			copy(order, s.layoutOrder)
+			s.layoutOrder = order
+		}
+		s.layoutOrder[tail] = key
+		if s.layouts == nil {
+			s.layouts = make(map[layoutKey]*layout)
+		}
 		s.layouts[key] = l
 		s.layoutBytes += layoutSize(text, cap(l.glyphs))
+	} else if viewport != nil && cap(l.glyphs) <= maxClippedGlyphs {
+		// Reuse modest growth without pinning a huge viewport's backing array.
+		s.clippedGlyphs = l.glyphs[:0]
 	}
 	return l
 }
@@ -993,7 +1203,7 @@ func (s *System) layoutStorage(text string, glyphs int) (*layout, bool) {
 	if needed > maxLayoutBytes {
 		return nil, false
 	}
-	var reuse *layout
+	var reuse, victim *layout
 	for len(s.layouts) >= maxLayouts || s.layoutBytes+needed > maxLayoutBytes {
 		key := s.layoutOrder[s.layoutHead]
 		old := s.layouts[key]
@@ -1002,13 +1212,20 @@ func (s *System) layoutStorage(text string, glyphs int) (*layout, bool) {
 		s.layoutHead = (s.layoutHead + 1) % maxLayouts
 		capacity := cap(old.glyphs)
 		s.layoutBytes -= layoutSize(key.text, capacity)
-		if reuse == nil && capacity >= glyphs && capacity <= glyphs+8 {
+		if victim == nil {
+			victim = old
+		}
+		if reuse == nil && capacity >= glyphs && capacity <= max(glyphs+16, glyphs*2) {
 			reuse = old
 		}
 	}
 	if reuse != nil && s.layoutBytes+layoutSize(text, cap(reuse.glyphs)) <= maxLayoutBytes {
 		*reuse = layout{glyphs: reuse.glyphs[:0]}
 		return reuse, true
+	}
+	if victim != nil {
+		*victim = layout{glyphs: make([]positioned, 0, glyphs)}
+		return victim, true
 	}
 	return &layout{glyphs: make([]positioned, 0, glyphs)}, true
 }
@@ -1036,19 +1253,23 @@ func numericLabel(text string) bool {
 
 // kernEntry memoizes one kerning pair in a small direct-mapped cache.
 type kernEntry struct {
-	source *source
-	size   fixed.Int26_6
-	a, b   sfnt.GlyphIndex
-	value  fixed.Int26_6
+	slot  uint8
+	size  fixed.Int26_6
+	a, b  sfnt.GlyphIndex
+	value fixed.Int26_6
 }
 
-func (s *System) kern(src *source, size fixed.Int26_6, a, b sfnt.GlyphIndex) fixed.Int26_6 {
-	e := &s.kerns[(uint32(a)*2654435761^uint32(b)*40503^uint32(size))%uint32(len(s.kerns))]
-	if e.source == src && e.size == size && e.a == a && e.b == b {
+func (s *System) kern(src *source, slot uint8, size fixed.Int26_6, a, b sfnt.GlyphIndex) fixed.Int26_6 {
+	if s.kerns == nil {
+		s.kerns = new([256]kernEntry)
+	}
+	hash := uint32(a)*2654435761 ^ uint32(b)*40503 ^ uint32(size) ^ uint32(slot)*97
+	e := &s.kerns[hash%uint32(len(s.kerns))]
+	if e.slot == slot && e.size == size && e.a == a && e.b == b {
 		return e.value
 	}
 	value, _ := src.font.Kern(&s.buffer, a, b, size, font.HintingFull)
-	*e = kernEntry{src, size, a, b, value}
+	*e = kernEntry{slot, size, a, b, value}
 	return value
 }
 
@@ -1058,11 +1279,11 @@ func (s *System) selectSource(r rune, bold bool) *source {
 		weight = 1
 	}
 	if r >= 0 && r < 128 {
-		if src := s.asciiSources[weight][r]; src != nil {
-			return src
+		if slot := s.asciiSources[weight][r]; slot != 0 {
+			return s.positionFonts()[slot-1]
 		}
 		src := s.resolveSource(r, bold)
-		s.asciiSources[weight][r] = src
+		s.asciiSources[weight][r] = s.fontSlot(src, weight) + 1
 		return src
 	}
 	key := coverageKey{r, bold}
@@ -1076,6 +1297,9 @@ func (s *System) selectSource(r rune, bold bool) *source {
 	}
 	*slot = key
 	s.coverageHead = (s.coverageHead + 1) % maxGlyphs
+	if s.coverage == nil {
+		s.coverage = make(map[coverageKey]*source)
+	}
 	s.coverage[key] = src
 	return src
 }

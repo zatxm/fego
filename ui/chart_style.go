@@ -4,7 +4,7 @@ package ui
 // Neutral chart components and use the same tokens as the surrounding controls.
 func chartCanvas(w, h float32, draw func(*Painter)) *Element {
 	e := Canvas(w, h, draw).Radius(14)
-	e.style.card = true
+	e.style.flags |= styleCard
 	return e
 }
 

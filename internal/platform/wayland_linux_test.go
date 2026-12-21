@@ -183,6 +183,78 @@ func TestWaylandDecorOutline(t *testing.T) {
 	}
 }
 
+func TestWaylandDecorDamage(t *testing.T) {
+	b := &waylandBackend{}
+	w := &waylandWindow{b: b, logical: image.Pt(400, 300), pixels: image.Pt(400, 300), scale: 120,
+		offset: image.Pt(wlResizeBorder, wlTitleHeight+wlResizeBorder), decorDirty: decorFull}
+	frame := image.NewRGBA(image.Rectangle{Max: w.pixels})
+	bands := w.decorBands()
+	checkUploads := func(want []image.Rectangle) {
+		t.Helper()
+		i := 0
+		w.uploadDecor(func(img *image.RGBA) {
+			if i >= len(want) || img.Rect != want[i] {
+				t.Fatalf("unexpected upload %d: %v, want %v", i, img.Rect, want)
+			}
+			draw.Draw(frame, img.Rect, img, img.Rect.Min, draw.Src)
+			i++
+		})
+		if i != len(want) || w.decorDirty != decorClean {
+			t.Fatalf("uploaded %d bands, want %d, dirty=%d", i, len(want), w.decorDirty)
+		}
+	}
+	w.decorMotion(380, 20)
+	checkUploads(bands[:])
+	w.shownFrame = true
+	w.decorMotion(100, 20)
+	checkUploads(bands[:1])
+	w.decorButton(380, 20, 1, true, 0, 0)
+	checkUploads(bands[:1])
+	w.decorButton(100, 20, 1, false, 0, 0)
+	checkUploads(bands[:1])
+	w.SetDecorationColors(color.RGBA{1, 2, 3, 255}, color.RGBA{}, color.RGBA{}, color.RGBA{4, 5, 6, 255}, color.RGBA{})
+	w.dirtyHeader()
+	checkUploads(bands[:])
+
+	// On an ARGB shm buffer, a second channel swap would corrupt untouched sides.
+	frame.SetRGBA(0, 100, color.RGBA{6, 5, 4, 255})
+	rest := frame.Pix[frame.PixOffset(0, w.offset.Y):]
+	before := bytes.Clone(rest)
+	w.decorMotion(380, 20)
+	w.paintDecor(frame)
+	if w.changed.count != 1 || w.changed.rects[0] != bands[0] || !bytes.Equal(rest, before) {
+		t.Fatal("header damage affected the rest of the frame")
+	}
+	if b.decorFont != nil {
+		t.Fatal("an empty title initialized the font system")
+	}
+}
+
+func TestWaylandDecorFontShared(t *testing.T) {
+	b := &waylandBackend{}
+	title := image.NewRGBA(image.Rect(0, 0, 400, wlTitleHeight))
+	paint := func() *waylandWindow {
+		w := &waylandWindow{b: b, logical: image.Pt(400, 300), pixels: image.Pt(400, 300), scale: 120,
+			offset: image.Pt(0, wlTitleHeight), maximized: true, title: "Test", titleIcon: image.NewNRGBA(image.Rect(0, 0, 4, 4))}
+		w.paintDecorPixels(title)
+		return w
+	}
+	w := paint()
+	font := b.decorFont
+	if font == nil || w.titleIconRaster == nil {
+		t.Fatal("missing title resources")
+	}
+	defer font.Close()
+	w.Close()
+	if w.titleIconRaster != nil || b.decorFont != font {
+		t.Fatal("closing the window should release its raster and keep the shared font")
+	}
+	paint().Close()
+	if b.decorFont != font {
+		t.Fatal("second window replaced the shared font")
+	}
+}
+
 func TestWaylandSurroundingText(t *testing.T) {
 	large := bytes.Repeat([]byte("汉字"), 3000)
 	s, a, c, r := waylandSurrounding(string(large), 3000, 3002, false)
@@ -252,6 +324,12 @@ func TestWaylandNative(t *testing.T) {
 				})
 				if w.front != buf || w.frame == 0 || w.changed.count != 2 {
 					t.Error("partial update did not submit both damage rectangles")
+				}
+				if w.ClientDecorations() {
+					w.SetTitle("Updated title")
+					if w.decorDirty != decorHeader {
+						t.Error("title change should repaint only the header")
+					}
 				}
 				stage = 4
 				go send()

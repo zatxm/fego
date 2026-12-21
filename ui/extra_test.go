@@ -21,7 +21,7 @@ func TestCalendarLeapMonthAndKeyboard(t *testing.T) {
 		if day.style.button != outsideDayButton {
 			count++
 		}
-		if calendar.dates[i].Day() == 29 && !day.hidden {
+		if calendar.dates[i].Day() == 29 && !day.has(flagHidden) {
 			leap = day
 		}
 	}
@@ -77,11 +77,11 @@ func TestDatePickerInvalidEditAndChoosingCurrentDate(t *testing.T) {
 	rest := below.rect
 	toggle := picker.children[0].children[1]
 	clickElement(tester, toggle)
-	if below.rect != rest || picker.Calendar.hidden {
+	if below.rect != rest || picker.Calendar.has(flagHidden) {
 		t.Fatal("opening the popover shifted the surrounding form")
 	}
 	tester.Key("Escape", false, false)
-	if !picker.Calendar.hidden || tester.Document.live.focused != toggle {
+	if !picker.Calendar.has(flagHidden) || tester.Document.live.focused != toggle {
 		t.Fatal("Escape did not dismiss the popover and restore focus")
 	}
 	clickElement(tester, toggle)
@@ -95,7 +95,7 @@ func TestDatePickerInvalidEditAndChoosingCurrentDate(t *testing.T) {
 		t.Fatal("selected day missing")
 	}
 	clickElement(tester, current)
-	if !picker.Valid() || picker.Input.Text() != "2024-02-29" || !picker.Calendar.hidden {
+	if !picker.Valid() || picker.Input.Text() != "2024-02-29" || !picker.Calendar.has(flagHidden) {
 		t.Fatal("choosing current day did not restore invalid input and close picker")
 	}
 	tester.Key("a", false, true)
@@ -136,11 +136,11 @@ func TestNumberInputValidationStepAndKeyboard(t *testing.T) {
 		t.Fatal("valid decimal rejected")
 	}
 	clickElement(tester, input.plus)
-	if input.Value() != 1 || !input.plus.disabled {
+	if input.Value() != 1 || !input.plus.has(flagDisabled) {
 		t.Fatal("upper bound did not clamp and disable increment")
 	}
 	input.SetValue(-4)
-	if input.Value() != 0 || !input.minus.disabled || !input.Valid() {
+	if input.Value() != 0 || !input.minus.has(flagDisabled) || !input.Valid() {
 		t.Fatal("programmatic lower-bound clamp failed")
 	}
 	if input.Input.label != "Opacity" {
@@ -198,7 +198,7 @@ func TestComboBoxFiltersAcceptsKeyboardAndFreeText(t *testing.T) {
 	defer tester.Close()
 	clickElement(tester, combo.Input)
 	tester.Type("AP")
-	if len(combo.matches) != 2 || combo.option(0) != "Apple" || combo.Choices.hidden {
+	if len(combo.matches) != 2 || combo.option(0) != "Apple" || combo.Choices.has(flagHidden) {
 		t.Fatalf("matches=%v", combo.matches)
 	}
 	// The suggestions are ordinary retained list controls in the tab sequence.
@@ -208,7 +208,7 @@ func TestComboBoxFiltersAcceptsKeyboardAndFreeText(t *testing.T) {
 		t.Fatal("suggestions not keyboard reachable")
 	}
 	tester.Key("ArrowDown", false, false)
-	if combo.Text() != "Apple" || combo.Choices.hidden {
+	if combo.Text() != "Apple" || combo.Choices.has(flagHidden) {
 		t.Fatal("arrow selection did not preserve open list")
 	}
 	tester.Key("ArrowDown", false, false)
@@ -216,16 +216,16 @@ func TestComboBoxFiltersAcceptsKeyboardAndFreeText(t *testing.T) {
 		t.Fatal(combo.Text())
 	}
 	tester.Key("Enter", false, false)
-	if combo.Text() != "Apricot" || !combo.Choices.hidden || tester.Document.live.focused != combo.Input {
+	if combo.Text() != "Apricot" || !combo.Choices.has(flagHidden) || tester.Document.live.focused != combo.Input {
 		t.Fatal("Enter did not accept the selected suggestion")
 	}
 	tester.Key("a", false, true)
 	tester.Type("custom fruit")
-	if combo.Text() != "custom fruit" || !combo.Choices.hidden || combo.noMatches.hidden {
+	if combo.Text() != "custom fruit" || !combo.Choices.has(flagHidden) || combo.noMatches.has(flagHidden) {
 		t.Fatal("free text or empty-match indication failed")
 	}
 	combo.SetText("中文")
-	if !combo.noMatches.hidden || combo.Input.Text() != "中文" {
+	if !combo.noMatches.has(flagHidden) || combo.Input.Text() != "中文" {
 		t.Fatal("programmatic text did not close suggestions")
 	}
 	if len(changes) != 4 {

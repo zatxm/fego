@@ -87,9 +87,13 @@ func (p *xRenderPresenter) resize(w *xWindow, width int) {
 func (p *xRenderPresenter) freeSource(d uintptr) {
 	if p.src != 0 {
 		xr.freePicture(d, p.src)
-		xr.freePixmap(d, p.pix)
-		p.src, p.pix = 0, 0
+		p.src = 0
 	}
+	if p.pix != 0 {
+		xr.freePixmap(d, p.pix)
+		p.pix = 0
+	}
+	p.width, p.rows = 0, 0
 }
 
 func (p *xRenderPresenter) close(d uintptr) {

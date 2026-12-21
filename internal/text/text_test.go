@@ -17,10 +17,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
+	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/fixed"
 )
 
 func testSystem(t testing.TB) *System {
@@ -32,6 +36,34 @@ func testSystem(t testing.TB) *System {
 		}
 	})
 	return s
+}
+
+func TestSystemSizeAndLazyCaches(t *testing.T) {
+	if size := unsafe.Sizeof(System{}); size > 5400 {
+		t.Fatalf("System occupies %d bytes, want at most 5400", size)
+	}
+	s := testSystem(t)
+	if s.glyphs != nil || s.coverage != nil || s.layouts != nil || s.blend != nil {
+		t.Fatal("New allocated caches eagerly")
+	}
+	s.regular[0] = &source{font: bundled()[0]}
+	s.Measure("1", 16, false)
+	if len(s.glyphs) == 0 || s.layouts != nil || s.coverage != nil || s.blend != nil {
+		t.Fatal("measuring a digit should populate only the glyph map")
+	}
+	s.Measure("AV", 16, false)
+	if len(s.layouts) == 0 || s.coverage != nil || s.blend != nil {
+		t.Fatal("measuring ASCII should add a layout without coverage or blending")
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	s.Draw(dst, dst.Rect, "AV", 0, 0, 16, color.RGBA{A: 127}, false)
+	if s.blend == nil || s.coverage != nil {
+		t.Fatal("drawing translucent ASCII should allocate only the blend table")
+	}
+	s.Measure("é", 16, false)
+	if s.coverage[coverageKey{'é', false}] == nil {
+		t.Fatal("non-ASCII glyph missing from coverage cache")
+	}
 }
 
 func TestMeasureUnicodeAndLines(t *testing.T) {
@@ -81,6 +113,151 @@ func TestHitRuneOffsetsAndLongLines(t *testing.T) {
 	}
 	if len(s.layouts) != before {
 		t.Fatal("hit testing populated prefix layouts")
+	}
+}
+
+func TestASCIIFastPaths(t *testing.T) {
+	s := testSystem(t)
+	const label = "AV\tTo\r WA"
+	if !isASCII(label) || !isASCII("\x00\x7f") || isASCII("x\x80") || isASCII("café") {
+		t.Fatal("incorrect ASCII detection")
+	}
+	for _, bold := range []bool{false, true} {
+		var widths [len(label) + 1]float32
+		for i := range widths {
+			widths[i], _ = s.Measure(label[:i], 17.5, bold)
+		}
+		for x := float32(0.5); x <= widths[len(label)]+1; x += 0.5 {
+			hit, fit := 0, 0
+			for i := range len(label) {
+				if x >= (widths[i]+widths[i+1])/2 {
+					hit = i + 1
+				}
+				if x >= widths[i+1] {
+					fit = i + 1
+				}
+			}
+			if got := s.Hit(label, 17.5, bold, x); got != hit {
+				t.Fatalf("Hit at %v bold=%v: got %d, want %d", x, bold, got, hit)
+			}
+			if got := s.FitWidth(label+"\nnext", 17.5, bold, x); got != fit {
+				t.Fatalf("FitWidth at %v bold=%v: got %d, want %d", x, bold, got, fit)
+			}
+		}
+		if n := testing.AllocsPerRun(100, func() {
+			s.Measure(label, 17.5, bold)
+			s.Hit(label, 17.5, bold, 1000)
+			s.FitWidth(label+"\nnext", 17.5, bold, 1000)
+		}); n != 0 {
+			t.Fatalf("warm ASCII operations allocated %v times", n)
+		}
+	}
+	// The last ASCII byte before a combining mark belongs to the NFC segment.
+	for x := float32(0); x < 120; x += 0.5 {
+		want := s.Hit("AV café!", 18, false, x)
+		if want >= len("AV cafe") {
+			want++
+		}
+		if got := s.Hit("AV cafe\u0301!", 18, false, x); got != want {
+			t.Fatalf("mixed NFC boundary at %v: got %d, want %d", x, got, want)
+		}
+	}
+}
+
+func TestFitWidthWithCachedLayouts(t *testing.T) {
+	s := testSystem(t)
+	for _, label := range []string{"AV\t", "café", "cafe\u0301", "中文 test", "A\r\nB", "a\u2028b", "a\u2029b"} {
+		var want [128]int
+		for x := range want {
+			want[x] = s.FitWidth(label, 16, false, float32(x))
+		}
+		s.Measure(label, 16, false)
+		for x, n := range want {
+			if got := s.FitWidth(label, 16, false, float32(x)); got != n {
+				t.Fatalf("cached FitWidth(%q, %d) = %d, want %d", label, x, got, n)
+			}
+		}
+	}
+}
+
+func TestRasterizeMatchesOpenType(t *testing.T) {
+	s := testSystem(t)
+	for _, src := range []*source{{font: bundled()[0]}, {font: bundled()[1]}, s.selectSource('中', false)} {
+		for _, px := range []float32{0.5, 13.75, 22.25, 31.5, 32, 48, 96, 512} {
+			q := fontSize(px)
+			face, err := opentype.NewFace(src.font, &opentype.FaceOptions{
+				Size: float64(q) / 64, DPI: 72, Hinting: font.HintingFull,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range " WjÁéø&\u0301中\U0010ffff" {
+				key := glyphKey{src, q, r}
+				g := s.glyph(key)
+				s.rasterize(key, g)
+				rect, mask, at, _, _ := face.Glyph(fixed.Point26_6{}, r)
+				if mask == nil || rect.Empty() {
+					if g.pix != nil || !g.rasterized {
+						t.Fatalf("%U at %v: expected cached empty glyph", r, px)
+					}
+					continue
+				}
+				want := image.NewAlpha(rect)
+				draw.Draw(want, rect, mask, at, draw.Src)
+				if lut := glyphContrast(q); lut != nil {
+					for i, v := range want.Pix {
+						want.Pix[i] = lut[v]
+					}
+				}
+				if s.glyphBounds(g) != rect || !bytes.Equal(g.pix, want.Pix) {
+					t.Fatalf("%U at %v in %q differs from opentype: bounds %v, want %v", r, px, src.name, s.glyphBounds(g), rect)
+				}
+			}
+			face.Close()
+		}
+	}
+}
+
+func TestGlyphStorageAndEviction(t *testing.T) {
+	s := testSystem(t)
+	s.regular[0] = &source{font: bundled()[0]}
+	s.Measure("1", 16, false)
+	if s.kerns != nil || s.layoutOrder != nil {
+		t.Fatal("single digit allocated kerning or layout queues")
+	}
+	s.Measure("WA", 16, false)
+	if s.kerns == nil || len(s.layoutOrder) == 0 || len(s.layoutOrder) >= maxLayouts {
+		t.Fatal("first label did not allocate small caches")
+	}
+	render := func(px float32) *glyph {
+		key := glyphKey{s.regular[0], fontSize(px), 'W'}
+		g := s.glyph(key)
+		s.rasterize(key, g)
+		if cap(g.pix) != len(g.pix) || s.rastMask.Pix != nil {
+			t.Fatal("mask exposed extra storage or stayed attached to the rasterizer")
+		}
+		return g
+	}
+	small := render(16)
+	tail := len(s.maskSlab)
+	if len(small.pix) == 0 || tail+len(small.pix) != 4<<10 {
+		t.Fatal("small mask did not use a 4 KiB slab")
+	}
+	medium := render(48)
+	if n := len(medium.pix); n <= 1024 || n > 2048 || len(s.maskSlab) != tail || s.rast.Bounds().Empty() {
+		t.Fatalf("unexpected slab or scratch usage for %d-pixel mask", n)
+	}
+	large := render(96)
+	if len(large.pix) <= 2048 || len(s.maskSlab) != tail || !reflect.ValueOf(s.rast).IsZero() {
+		t.Fatal("large glyph consumed a slab or retained rasterizer scratch")
+	}
+	for s.evictOneGlyph(glyphKey{}) {
+	}
+	if s.glyphBytes != 0 || len(s.glyphs) != 0 || s.asciiGlyphs['W'] != nil {
+		t.Fatal("glyph eviction retained mask bytes or cache entries")
+	}
+	if g := render(16); g == small || !bytes.Equal(g.pix, small.pix) {
+		t.Fatal("re-rendering an evicted glyph changed the mask")
 	}
 }
 
@@ -156,7 +333,7 @@ func TestChineseSystemFallback(t *testing.T) {
 				t.Fatalf("%s is missing %c (bold=%v)", key.source.name, r, bold)
 			}
 			s.rasterize(key, g)
-			if g.mask == nil || len(g.mask.Pix) == 0 {
+			if len(g.pix) == 0 {
 				t.Fatalf("%c produced no glyph mask", r)
 			}
 		}
@@ -178,11 +355,12 @@ func TestCacheBudgets(t *testing.T) {
 	if len(s.glyphs) > maxGlyphs || len(s.coverage) > maxGlyphs {
 		t.Fatalf("glyph budget exceeded: %d glyphs, %d coverage entries", len(s.glyphs), len(s.coverage))
 	}
-	for size := float32(1); size < maxFaces+5; size++ {
-		s.Measure("M", size, false)
-	}
-	if len(s.faces) > maxFaces {
-		t.Fatalf("face budget exceeded: %d", len(s.faces))
+	for size := float32(1); size < maxMetrics+5; size++ {
+		q := fontSize(size)
+		want, err := s.latin(0).font.Metrics(&s.buffer, q, font.HintingFull)
+		if got := s.lineMetrics(q); err != nil || got != want {
+			t.Fatalf("metrics for %v: got %+v, want %+v (%v)", size, got, want, err)
+		}
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, 700, 800))
 	for r := rune('!'); r <= '~'; r++ {
@@ -207,6 +385,9 @@ func TestOversizedTextKeepsOnlyVisibleGlyphs(t *testing.T) {
 		left: -math.MaxFloat32, right: math.MaxFloat32,
 		top: -math.MaxFloat32, bottom: math.MaxFloat32,
 	})
+	if len(full.glyphs) <= 512 || cap(s.clippedGlyphs) > 512 {
+		t.Fatalf("placed %d glyphs, retained capacity %d", len(full.glyphs), cap(s.clippedGlyphs))
+	}
 	viewport := glyphViewport{x: -530, y: -54, left: 31, right: 328, top: 3, bottom: 91}
 	var want []positioned
 	for _, g := range full.glyphs {
@@ -227,6 +408,21 @@ func TestOversizedTextKeepsOnlyVisibleGlyphs(t *testing.T) {
 		if result.w != full.w || result.h != full.h || result.minX != full.minX || result.maxX != full.maxX {
 			t.Fatal("clipping changed text metrics")
 		}
+	}
+}
+
+func TestClippedGlyphScratchReuse(t *testing.T) {
+	s := testSystem(t)
+	s.clippedGlyphs = make([]positioned, 0, 1024)
+	text := strings.Repeat("A", 200) + strings.Repeat("\n", 4096)
+	viewport := glyphViewport{right: math.MaxFloat32, bottom: math.MaxFloat32}
+	first := s.layout(text, fontSize(14), false, &viewport)
+	if len(first.glyphs) != 200 || cap(s.clippedGlyphs) > 512 {
+		t.Fatalf("placed %d glyphs, retained capacity %d", len(first.glyphs), cap(s.clippedGlyphs))
+	}
+	second := s.layout(text, fontSize(14), false, &viewport)
+	if len(second.glyphs) != 200 || &first.glyphs[0] != &second.glyphs[0] {
+		t.Fatal("repeated draw did not reuse the clipped glyph buffer")
 	}
 }
 
@@ -329,6 +525,7 @@ func TestConcurrentAndClose(t *testing.T) {
 	}
 	workers.Wait()
 	s.Measure("123.45", 16, false)
+	s.layout(strings.Repeat("a", 4096), fontSize(16), false, &glyphViewport{})
 	files := make([]io.Closer, 0, len(s.sources))
 	for _, src := range s.sources {
 		files = append(files, src.file)
@@ -357,6 +554,9 @@ func TestConcurrentAndClose(t *testing.T) {
 		t.Fatalf("closed system measured %v,%v", w, h)
 	}
 	if s.regular != [2]*source{} || s.cjk != [2]*source{} || s.symbol != nil ||
+		s.glyphs != nil || s.coverage != nil || s.layouts != nil || s.blend != nil ||
+		s.clippedGlyphs != nil || s.coverageOrder != (keyOrder[coverageKey]{}) ||
+		s.layoutOrder != nil || s.kerns != nil || s.maskSlab != nil || !reflect.ValueOf(s.rast).IsZero() ||
 		!reflect.ValueOf(s.buffer).IsZero() || s.numeric.glyphs != nil {
 		t.Fatal("closed system retained font or scratch data")
 	}
@@ -472,6 +672,121 @@ func BenchmarkCachedDraw(b *testing.B) {
 	}
 }
 
+func TestOpaqueDrawSkipsBlendTable(t *testing.T) {
+	s := testSystem(t)
+	s.regular[0] = &source{font: bundled()[0]}
+	dst := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	for _, italic := range []bool{false, true} {
+		clear(dst.Pix)
+		if italic {
+			s.DrawStyled(dst, dst.Rect, "AV", 0, 0, 16, color.RGBA{70, 85, 97, 255}, false, true, image.Rectangle{}, color.RGBA{})
+		} else {
+			s.Draw(dst, dst.Rect, "AV", 0, 0, 16, color.RGBA{1, 2, 3, 255}, false)
+		}
+		partial := false
+		for i := 3; i < len(dst.Pix); i += 4 {
+			if a := dst.Pix[i]; a > 0 && a < 255 {
+				partial = true
+				break
+			}
+		}
+		if !partial || s.blend != nil || s.blendEpoch != 0 {
+			t.Fatalf("italic=%v: expected antialiased glyphs without a blend table or epoch", italic)
+		}
+	}
+}
+
+func TestOpaqueInkPreservesTranslucentBlend(t *testing.T) {
+	s := testSystem(t)
+	dst := image.NewRGBA(image.Rect(0, 0, 3, 1))
+	mask := []byte{0, 127, 255}
+	paint := func(ink color.RGBA) {
+		s.setInk(ink)
+		s.drawGlyph(dst, dst.Rect, mask, len(mask), image.Point{})
+	}
+	translucent := color.RGBA{10, 20, 30, 128}
+	paint(translucent)
+	if s.blend == nil || s.blend[127].epoch != s.blendEpoch {
+		t.Fatal("translucent blend entry missing")
+	}
+	table, entries, epoch := s.blend, *s.blend, s.blendEpoch
+	for _, ink := range []color.RGBA{{1, 2, 3, 255}, {80, 90, 100, 255}, {1, 2, 3, 255}, translucent} {
+		paint(ink)
+		if s.blendEpoch != epoch || s.blend != table || *s.blend != entries {
+			t.Fatalf("ink %v invalidated the cached translucent blend", ink)
+		}
+	}
+}
+
+func TestGlyphBlendAllocatedOnFirstBlend(t *testing.T) {
+	s := testSystem(t)
+	dst := image.NewRGBA(image.Rect(0, 0, 2, 1))
+	s.blendEpoch = math.MaxUint32
+	s.setInk(color.RGBA{1, 2, 3, 255})
+	s.drawGlyph(dst, dst.Rect, []byte{0, 255}, 2, image.Point{})
+	if s.blend != nil || s.blendEpoch != math.MaxUint32 || dst.RGBAAt(0, 0) != (color.RGBA{}) || dst.RGBAAt(1, 0) != s.ink {
+		t.Fatal("transparent and solid pixels should bypass the blend table")
+	}
+	s.setInk(color.RGBA{1, 2, 3, 127})
+	s.drawGlyph(dst, dst.Rect, []byte{0, 0}, 2, image.Point{})
+	if s.blend != nil {
+		t.Fatal("zero coverage allocated the blend table")
+	}
+	s.drawGlyph(dst, dst.Rect, []byte{127, 0}, 2, image.Point{})
+	if s.blend == nil || s.blend[127].epoch != 1 {
+		t.Fatal("partial coverage did not populate the blend table")
+	}
+	s.blendEpoch = math.MaxUint32
+	s.setInk(color.RGBA{10, 20, 30, 128})
+	if s.blend[127].epoch != 0 {
+		t.Fatal("ink epoch wrap reused stale blend terms")
+	}
+	s.drawGlyph(dst, dst.Rect, []byte{255, 0}, 2, image.Point{})
+	if s.blend[255].epoch != s.blendEpoch {
+		t.Fatal("translucent ink at full coverage bypassed blending")
+	}
+}
+
+func TestGlyphBlendAllChannelValues(t *testing.T) {
+	t.Run("opaque", func(t *testing.T) {
+		checkGlyphBlendChannels(t, func(v byte) color.RGBA { return color.RGBA{v, 255 - v, v ^ 0x55, 255} })
+	})
+	t.Run("premultiplied", func(t *testing.T) {
+		checkGlyphBlendChannels(t, func(v byte) color.RGBA { return color.RGBA{v, v / 2, 0, v} })
+	})
+}
+
+func checkGlyphBlendChannels(t *testing.T, sourceColor func(byte) color.RGBA) {
+	// Each source spans all 256 destination values (including alpha) along
+	// x and all 256 mask bytes along y. Each opaque RGB channel permutes
+	// 0..255, so every channel exercises all 256^3 input combinations.
+	s := testSystem(t)
+	r := image.Rect(0, 0, 256, 256)
+	mask := image.NewAlpha(r)
+	base, got, want := image.NewRGBA(r), image.NewRGBA(r), image.NewRGBA(r)
+	for i := range mask.Pix {
+		mask.Pix[i] = byte(i >> 8)
+		binary.LittleEndian.PutUint32(base.Pix[4*i:], uint32(byte(i))*0x01010101)
+	}
+	for src := range 256 {
+		ink := sourceColor(byte(src))
+		copy(got.Pix, base.Pix)
+		copy(want.Pix, base.Pix)
+		s.setInk(ink)
+		s.drawGlyph(got, r, mask.Pix, mask.Stride, image.Point{})
+		draw.DrawMask(want, r, image.NewUniform(ink), image.Point{}, mask, image.Point{}, draw.Over)
+		if bytes.Equal(got.Pix, want.Pix) {
+			continue
+		}
+		for i, b := range got.Pix {
+			if b != want.Pix[i] {
+				t.Fatalf("ink %v dst %d mask %d channel %d: got %d, want %d",
+					ink, base.Pix[i], mask.Pix[i/4], i%4, b, want.Pix[i])
+			}
+		}
+	}
+}
+
 func TestGlyphBlendMatchesDrawMask(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 8))
 	s := &System{}
@@ -497,9 +812,29 @@ func TestGlyphBlendMatchesDrawMask(t *testing.T) {
 		r := image.Rectangle{min, min.Add(mask.Rect.Size().Sub(mp))}
 		draw.DrawMask(want, r, image.NewUniform(ink), image.Point{}, mask, mp, draw.Over)
 		s.setInk(ink)
-		s.drawGlyph(got, r, mask, mp)
+		s.drawGlyph(got, r, mask.Pix, mask.Stride, mp)
 		if !bytes.Equal(got.Pix, want.Pix) {
 			t.Fatalf("ink %v mask %v r %v mp %v differs", ink, mask.Rect, r, mp)
+		}
+	}
+}
+
+func TestSpriteBackgroundFill(t *testing.T) {
+	s := testSystem(t)
+	under := color.RGBA{11, 99, 197, 255}
+	s.setInk(color.RGBA{90, 35, 4, 255})
+	// The last pixel of each odd-length sprite needs a single RGBA write.
+	for _, width := range []int{1, 2, 3} {
+		r := image.Rect(0, 0, width, 3)
+		mask := image.NewAlpha(r)
+		mask.Pix[1] = 127
+		g := &glyph{pix: mask.Pix, spriteSeen: true}
+		got, want := image.NewRGBA(r), image.NewRGBA(r)
+		s.copySprite(got, r, g, under)
+		draw.Draw(want, r, image.NewUniform(under), image.Point{}, draw.Src)
+		draw.DrawMask(want, r, image.NewUniform(s.ink), image.Point{}, mask, image.Point{}, draw.Over)
+		if !bytes.Equal(got.Pix, want.Pix) || s.blend != nil {
+			t.Fatalf("opaque sprite width %d differs from DrawMask or allocated a blend table", width)
 		}
 	}
 }
@@ -693,5 +1028,71 @@ func TestNamedFontSelectsCollectionFace(t *testing.T) {
 	}
 	if s2.openNamedFont(path, "MissingFace") != nil {
 		t.Fatal("a collection lookup accepted a missing face")
+	}
+}
+
+func TestLineHeightAvoidsBoldAndCacheAllocations(t *testing.T) {
+	s := New()
+	defer s.Close()
+	for _, size := range []float32{12, 14, 16, 22} {
+		gotReg := s.LineHeight(size, false)
+		gotBold := s.LineHeight(size, true)
+		if gotReg != gotBold || gotReg < size*1.5 {
+			t.Fatalf("LineHeight(%v) reg=%v bold=%v", size, gotReg, gotBold)
+		}
+	}
+	if s.regular[1] != nil || s.layouts != nil || s.glyphs != nil || s.kerns != nil {
+		t.Fatalf("LineHeight eagerly loaded bold font or caches: bold=%v layouts=%v glyphs=%v kerns=%v",
+			s.regular[1] != nil, s.layouts != nil, s.glyphs != nil, s.kerns != nil)
+	}
+	for _, size := range []float32{12, 14, 16, 22} {
+		_, h := s.Measure("Ag", size, false)
+		want := max(h, size*1.5)
+		if got := s.LineHeight(size, false); got != want {
+			t.Fatalf("LineHeight(%v) = %v, want %v", size, got, want)
+		}
+	}
+}
+
+func TestMonospaceLoadsWeightsLazily(t *testing.T) {
+	s := NewMonospace()
+	defer s.Close()
+	if s.regular[0] != nil || s.regular[1] != nil {
+		t.Fatal("NewMonospace eagerly loaded font weights")
+	}
+	if w, _ := s.Measure("hello", 14, false); w <= 0 {
+		t.Fatal("regular monospace failed to measure")
+	}
+	if s.regular[0] == nil || s.regular[1] != nil {
+		t.Fatal("regular monospace loaded bold face")
+	}
+	if w, _ := s.Measure("hello", 14, true); w <= 0 || s.regular[1] == nil {
+		t.Fatal("bold monospace failed to load lazily")
+	}
+}
+
+func TestLayoutEvictionReusesAlternatingLengths(t *testing.T) {
+	s := testSystem(t)
+	// Fill cache with alternating short (4-char) and medium (15-char) labels.
+	labels := make([]string, maxLayouts*2)
+	for i := range labels {
+		if i%2 == 0 {
+			labels[i] = fmt.Sprintf("K%03d", i)
+		} else {
+			labels[i] = fmt.Sprintf("Workspace %05d", i)
+		}
+	}
+	for i := range maxLayouts {
+		s.Measure(labels[i], 14, false)
+	}
+	// Evict and refill across alternating lengths; steady-state slices should be reused.
+	allocs := testing.AllocsPerRun(1, func() {
+		for i := maxLayouts; i < len(labels); i++ {
+			s.Measure(labels[i], 14, false)
+		}
+	})
+	// Each new key clones its string (1 alloc), plus at most a small number of initial cap upgrades.
+	if allocs > float64(maxLayouts+8) {
+		t.Fatalf("alternating layout eviction allocated too much: %.0f allocs for %d labels", allocs, maxLayouts)
 	}
 }

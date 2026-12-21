@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
+	"unsafe"
 )
 
 type Color = color.RGBA
@@ -119,82 +120,127 @@ const (
 	stacked
 )
 
+type styleFlag uint8
+
+const (
+	styleBgSet styleFlag = 1 << iota
+	styleFgSet
+	styleBorderSet
+	styleBold
+	styleFillW
+	styleFillH
+	styleCard
+	styleClip
+)
+
 type style struct {
-	w, h, minW, minH, maxW, maxH, grow                      float32
-	padding                                                 [4]float32
-	gap, radius, font                                       float32
-	align, justify                                          Align
-	bg, fg, border                                          Color
-	bgSet, fgSet, borderSet, bold, fillW, fillH, card, clip bool
-	dir                                                     direction
-	tone                                                    tone
-	button                                                  buttonStyle
-	icon                                                    controlIcon
-	columns                                                 int
+	w, h, minW, minH, maxW, maxH, grow float32
+	padding                            [4]float32
+	gap, radius, font                  float32
+	columns                            int32
+	bg, fg, border                     Color
+	align, justify                     Align
+	dir                                direction
+	tone                               tone
+	button                             buttonStyle
+	icon                               controlIcon
+	flags                              styleFlag
 }
+
+func (s *style) has(flag styleFlag) bool { return s.flags&flag != 0 }
+
+type elementFlag uint8
+
+const (
+	flagDisabled elementFlag = 1 << iota
+	flagHidden
+	flagPrimary
+	flagSelectableText
+	flagScrollable
+	flagPlainMarkdown
+	flagMarkdownTarget
+)
 
 // Element is owned by one view. Mutate it on the UI thread; use Window.Update
 // when data arrives from a goroutine. Children cannot be shared between parents.
 type Element struct {
-	id                        uint64
-	kind                      kind
-	layoutY                   float32
-	style                     style
-	parent                    *Element
-	children                  []*Element
-	view                      *view
-	rect, clip                Rect
-	text, label               string
-	tooltip                   string
-	disabled, hidden, primary bool
-	selectableText            bool
-	measuredHeight            float32 // retained virtual row
-	measureGen                uint32
-	measureW, measureH        float32
-	onClick                   func()
-	scroll, contentH          float32
-	scrollable                bool
-	rowIndex                  int32 // retained virtual row
-	*widget                         // control state; layout-only elements share noWidget
+	parent             *Element
+	view               *view
+	*widget            // control state; layout-only elements share noWidget
+	onClick            func()
+	children           []*Element
+	text               string
+	id                 uint64
+	style              style
+	rect, clip         Rect
+	layoutY            float32
+	scroll, contentH   float32
+	measuredHeight     float32 // retained virtual row
+	measureGen         uint32
+	measureW, measureH float32
+	rowIndex           int32 // retained virtual row
+	kind               kind
+	flags              elementFlag
+}
+
+func (e *Element) has(flag elementFlag) bool { return e.flags&flag != 0 }
+
+func (e *Element) setFlag(flag elementFlag, on bool) {
+	if on {
+		e.flags |= flag
+	} else {
+		e.flags &^= flag
+	}
 }
 
 // widget holds state used by controls but not by plain boxes and labels.
 type widget struct {
-	busy                                                *busyIndicator
-	editor                                              *editorState
-	inputWrap                                           *inputWrap
-	wrap                                                *wrappedLabel
-	placeholder, floatingLabel                          string
-	checked, multiline, password, currentPage, readOnly bool
-	persistentPlaceholder                               bool
-	pagination                                          pageControl
-	value, minimum, maximum                             float64
-	selected                                            int
-	options                                             []string
-	count                                               int
-	rowText                                             func(int) string
+	*inputState
+	*richState
+	*canvasState
 	*tableState
 	*treeState
-	richWrap       *richWrap
-	spans          []Span
-	bitmap         image.Image
-	draw           func(*Painter)
-	onPoint        func(float32, float32)
-	onHover        func(float32, float32)
-	onNavigate     func(string)
-	onChange       func(string)
-	onToggle       func(bool)
-	onValue        func(float64)
-	onSelect       func(int)
-	onLink         func(string)
-	scrollX        float32
-	cursor, anchor int
-	undo           []textUndo
-	undoBytes      int
-	virtual        *VirtualListView
-	interval       *RangeSliderView
-	submit         func()
-	otpLength      int
+	busy                    *busyIndicator
+	wrap                    *wrappedLabel
+	virtual                 *VirtualListView
+	interval                *RangeSliderView
+	onToggle                func(bool)
+	onValue                 func(float64)
+	onSelect                func(int)
+	rowText                 func(int) string
+	label, tooltip          string
+	options                 []string
+	value, minimum, maximum float64
+	selected, count         int
+	checked, currentPage    bool
+	pagination              pageControl
+}
+
+type canvasState struct {
+	bitmap     image.Image
+	draw       func(*Painter)
+	onPoint    func(float32, float32)
+	onHover    func(float32, float32)
+	onNavigate func(string)
+}
+
+type richState struct {
+	richWrap *richWrap
+	onLink   func(string)
+	spans    []Span
+}
+
+type inputState struct {
+	editor                                               *editorState
+	inputWrap                                            *inputWrap
+	onChange                                             func(string)
+	submit                                               func()
+	placeholder, floatingLabel                           string
+	undo                                                 []textUndo
+	cursor, anchor                                       int
+	undoBytes, otpLength                                 int
+	scrollX                                              float32
+	multiline, password, readOnly, persistentPlaceholder bool
 }
 
 // Only tables and trees retain row storage and ordering state.
@@ -210,22 +256,67 @@ type treeState struct {
 	expanded    map[*TreeNode]bool
 }
 
-// noWidget is read-only; own gives an element private state before any write.
-var noWidget = widget{selected: -1}
+// Shared defaults are read-only. Setters that work on arbitrary elements
+// must acquire private state before writing through an embedded pointer.
+var (
+	noInput  inputState
+	noRich   richState
+	noCanvas canvasState
+	noWidget = widget{selected: -1, inputState: &noInput, richState: &noRich, canvasState: &noCanvas}
+)
 
 func (e *Element) own() *widget {
 	if e.widget == &noWidget {
-		e.widget = &widget{selected: -1}
+		e.widget = &widget{selected: -1, inputState: &noInput, richState: &noRich, canvasState: &noCanvas}
 	}
 	return e.widget
+}
+
+func (e *Element) ownInput() *inputState {
+	if e.inputState == &noInput {
+		e.own().inputState = &inputState{}
+	}
+	return e.inputState
+}
+
+func (e *Element) ownCanvas() *canvasState {
+	if e.widget == &noWidget {
+		// Canvases, images and navigation buttons can acquire both at once.
+		w := new(struct {
+			widget
+			state canvasState
+		})
+		w.selected, w.inputState, w.richState, w.canvasState = -1, &noInput, &noRich, &w.state
+		e.widget = &w.widget
+	} else if e.canvasState == &noCanvas {
+		e.canvasState = &canvasState{}
+	}
+	return e.canvasState
 }
 
 var elementIDs atomic.Uint64
 
 func element(k kind) *Element {
 	e := &Element{id: elementIDs.Add(1) << 32, kind: k, style: style{radius: 8, align: Stretch}, widget: &noWidget}
-	if k != kBox && k != kText && k != kSeparator && k != kButton && k != kVirtualRow {
-		e.widget = &widget{selected: -1}
+	switch k {
+	case kBox, kText, kSeparator, kButton, kVirtualRow, kImage, kCanvas:
+	case kInput, kEditor:
+		// Keep each control's widget and its private state in one allocation.
+		w := new(struct {
+			widget
+			state inputState
+		})
+		w.selected, w.richState, w.inputState, w.canvasState = -1, &noRich, &w.state, &noCanvas
+		e.widget = &w.widget
+	case kRichText:
+		w := new(struct {
+			widget
+			state richState
+		})
+		w.selected, w.richState, w.inputState, w.canvasState = -1, &w.state, &noInput, &noCanvas
+		e.widget = &w.widget
+	default:
+		e.own()
 	}
 	return e
 }
@@ -253,7 +344,7 @@ func Grid(columns int, children ...*Element) *Element {
 	}
 	e := Box(children...).Gap(12)
 	e.style.dir = grid
-	e.style.columns = columns
+	e.style.columns = int32(min(columns, math.MaxInt32))
 	return e
 }
 
@@ -263,14 +354,14 @@ const CardShadowHeight = 6
 
 func Card(children ...*Element) *Element {
 	e := Column(children...).Padding(24).Radius(14).Gap(24)
-	e.style.card = true
+	e.style.flags |= styleCard
 	return e
 }
 
 // ScrollView clips one retained content tree and scrolls it vertically.
 func ScrollView(content *Element) *Element {
 	e := Box(content).Clip()
-	e.scrollable = true
+	e.flags |= flagScrollable
 	return e
 }
 func Text(s string) *Element { e := element(kText); e.text = s; return e }
@@ -285,7 +376,7 @@ func WrappedText(s string) *Element {
 // SelectableText allows a reader to select and copy the text in this element
 // and its label descendants, including formatted Markdown.
 func (e *Element) SelectableText() *Element {
-	e.selectableText = true
+	e.flags |= flagSelectableText
 	e.touch(false)
 	return e
 }
@@ -297,7 +388,7 @@ func Button(s string, click func()) *Element {
 }
 func PrimaryButton(s string, click func()) *Element {
 	e := Button(s, click)
-	e.primary = true
+	e.flags |= flagPrimary
 	return e
 }
 func TextInput(s string) *Element {
@@ -375,12 +466,20 @@ func Tree(nodes ...*TreeNode) *Element {
 	e.rebuildTree()
 	return e.Height(240)
 }
-func Image(img image.Image) *Element { e := element(kImage); e.own().bitmap = img; return e }
+func Image(img image.Image) *Element {
+	e := element(kImage)
+	if img != nil {
+		e.ownCanvas().bitmap = img
+	}
+	return e
+}
 
 // Canvas invokes draw with a painter valid for the duration of the callback.
 func Canvas(width, height float32, draw func(*Painter)) *Element {
 	e := element(kCanvas)
-	e.own().draw = draw
+	if draw != nil {
+		e.ownCanvas().draw = draw
+	}
 	return e.Size(width, height)
 }
 
@@ -405,20 +504,38 @@ func RichText(spans ...Span) *Element {
 }
 
 func (e *Element) Children(children ...*Element) *Element {
-	retained := make(map[*Element]bool, len(children))
-	for _, c := range children {
-		if c == nil || c == e || retained[c] || (c.parent != nil && c.parent != e) || (c.view != nil && c.parent != e) {
+	var retained map[*Element]bool
+	if len(children) > 8 {
+		retained = make(map[*Element]bool, len(children))
+	}
+	for i, c := range children {
+		if c == nil || c == e || (c.parent != nil && c.parent != e) || (c.view != nil && c.parent != e) {
 			panic("ui: child must have one parent")
+		}
+		if retained != nil {
+			if retained[c] {
+				panic("ui: child must have one parent")
+			}
+			retained[c] = true
+		} else {
+			for j := range i {
+				if children[j] == c {
+					panic("ui: child must have one parent")
+				}
+			}
 		}
 		for p := e; p != nil; p = p.parent {
 			if p == c {
 				panic("ui: cyclic widget tree")
 			}
 		}
-		retained[c] = true
 	}
 	for _, c := range e.children {
-		if retained[c] {
+		if retained != nil {
+			if retained[c] {
+				continue
+			}
+		} else if slices.Contains(children, c) {
 			continue
 		}
 		if e.view != nil {
@@ -427,7 +544,11 @@ func (e *Element) Children(children ...*Element) *Element {
 		c.parent = nil
 		c.attach(nil)
 	}
-	e.children = append([]*Element(nil), children...)
+	if len(children) == 0 {
+		e.children = nil
+	} else {
+		e.children = append([]*Element(nil), children...)
+	}
 	for _, c := range children {
 		if c.parent == e {
 			continue
@@ -574,8 +695,8 @@ func (e *Element) SetText(s string) *Element {
 			}
 		}
 		if variable && !layout && e.style.h == 0 && e.view != nil {
-			_, before := e.view.text.Measure(e.text, e.view.font(e), e.style.bold)
-			_, after := e.view.text.Measure(s, e.view.font(e), e.style.bold)
+			_, before := e.view.text.Measure(e.text, e.view.font(e), e.style.has(styleBold))
+			_, after := e.view.text.Measure(s, e.view.font(e), e.style.has(styleBold))
 			layout = layout || before != after
 		}
 		previousText := e.text
@@ -800,13 +921,13 @@ func (e *Element) MaxWidth(w float32) *Element  { e.style.maxW = w; e.touch(true
 func (e *Element) MaxHeight(h float32) *Element { e.style.maxH = h; e.touch(true); return e }
 func (e *Element) Grow(weight float32) *Element { e.style.grow = weight; e.touch(true); return e }
 func (e *Element) Fill() *Element {
-	e.style.fillW, e.style.fillH = true, true
+	e.style.flags |= styleFillW | styleFillH
 	e.touch(true)
 	return e
 }
-func (e *Element) FillWidth() *Element { e.style.fillW = true; e.touch(true); return e }
+func (e *Element) FillWidth() *Element { e.style.flags |= styleFillW; e.touch(true); return e }
 func (e *Element) FillHeight() *Element {
-	e.style.fillH = true
+	e.style.flags |= styleFillH
 	e.touch(true)
 	return e
 }
@@ -827,8 +948,9 @@ func (e *Element) Padding(values ...float32) *Element {
 }
 func (e *Element) Radius(radius float32) *Element { e.style.radius = radius; e.touch(false); return e }
 func (e *Element) Background(c Color) *Element {
-	if !e.style.bgSet || e.style.bg != c {
-		e.style.bg, e.style.bgSet = c, true
+	if !e.style.has(styleBgSet) || e.style.bg != c {
+		e.style.bg = c
+		e.style.flags |= styleBgSet
 		e.touch(false)
 	}
 	return e
@@ -837,23 +959,25 @@ func (e *Element) Background(c Color) *Element {
 // Muted uses the active theme's muted foreground color.
 func (e *Element) Muted() *Element {
 	e.style.tone = mutedText
-	e.style.fgSet = false
+	e.style.flags &^= styleFgSet
 	e.touch(false)
 	return e
 }
 
 func (e *Element) TextColor(c Color) *Element {
-	e.style.fg, e.style.fgSet = c, true
+	e.style.fg = c
+	e.style.flags |= styleFgSet
 	e.touch(false)
 	return e
 }
 func (e *Element) Border(c Color) *Element {
-	e.style.border, e.style.borderSet = c, true
+	e.style.border = c
+	e.style.flags |= styleBorderSet
 	e.touch(false)
 	return e
 }
 func (e *Element) FontSize(size float32) *Element  { e.style.font = size; e.touch(true); return e }
-func (e *Element) Bold() *Element                  { e.style.bold = true; e.touch(true); return e }
+func (e *Element) Bold() *Element                  { e.style.flags |= styleBold; e.touch(true); return e }
 func (e *Element) AlignItems(align Align) *Element { e.style.align = align; e.touch(true); return e }
 func (e *Element) Justify(align Align) *Element    { e.style.justify = align; e.touch(true); return e }
 func (e *Element) Center() *Element {
@@ -861,35 +985,39 @@ func (e *Element) Center() *Element {
 	e.touch(true)
 	return e
 }
-func (e *Element) Clip() *Element { e.style.clip = true; e.touch(false); return e }
+func (e *Element) Clip() *Element { e.style.flags |= styleClip; e.touch(false); return e }
 func (e *Element) Disabled(disabled bool) *Element {
-	if e.disabled != disabled {
+	if e.has(flagDisabled) != disabled {
 		if e.view != nil {
 			e.view.cursorDirty = true
 		}
 		if disabled && e.view != nil {
 			e.view.forget(e)
 		}
-		e.disabled = disabled
+		e.setFlag(flagDisabled, disabled)
 		e.touch(false)
 	}
 	return e
 }
 func (e *Element) Hidden(hidden bool) *Element {
-	if e.hidden != hidden {
+	if e.has(flagHidden) != hidden {
 		if hidden && e.view != nil {
 			e.view.forget(e)
 		}
-		e.hidden = hidden
+		e.setFlag(flagHidden, hidden)
 		e.touch(true)
 	}
 	return e
 }
-func (e *Element) Placeholder(s string) *Element { e.own().placeholder = s; e.touch(false); return e }
+func (e *Element) Placeholder(s string) *Element {
+	e.ownInput().placeholder = s
+	e.touch(false)
+	return e
+}
 
 // ReadOnly keeps a text field selectable and copyable while preventing user edits.
 func (e *Element) ReadOnly(on bool) *Element {
-	e.own().readOnly = on
+	e.ownInput().readOnly = on
 	e.touch(false)
 	return e
 }
@@ -899,8 +1027,21 @@ func (e *Element) ContainsFocus() bool {
 	return e.view != nil && within(e.view.focused, e)
 }
 
-func (e *Element) Password(secret bool) *Element { e.own().password = secret; e.touch(false); return e }
-func (e *Element) Label(s string) *Element       { e.label = s; e.touch(false); return e }
+func (e *Element) Password(secret bool) *Element {
+	e.ownInput().password = secret
+	e.touch(false)
+	return e
+}
+func (e *Element) Label(s string) *Element {
+	if e.widget == nil {
+		e.widget = &noWidget
+	}
+	if e.label != s {
+		e.own().label = s
+	}
+	e.touch(false)
+	return e
+}
 
 // OnSubmit invokes fn when Enter is pressed in a single-line text field.
 func (e *Element) OnSubmit(fn func()) *Element {
@@ -912,12 +1053,22 @@ func (e *Element) OnSubmit(fn func()) *Element {
 }
 
 func (e *Element) OnClick(fn func()) *Element        { e.onClick = fn; return e }
-func (e *Element) OnChange(fn func(string)) *Element { e.own().onChange = fn; return e }
+func (e *Element) OnChange(fn func(string)) *Element { e.ownInput().onChange = fn; return e }
 func (e *Element) OnToggle(fn func(bool)) *Element   { e.own().onToggle = fn; return e }
 func (e *Element) OnValue(fn func(float64)) *Element { e.own().onValue = fn; return e }
 func (e *Element) OnSelect(fn func(int)) *Element    { e.own().onSelect = fn; return e }
-func (e *Element) OnLink(fn func(string)) *Element   { e.own().onLink = fn; return e }
-func (e *Element) Bounds() Rect                      { return e.rect }
+func (e *Element) OnLink(fn func(string)) *Element {
+	e.flags &^= flagMarkdownTarget
+	if e.richState == &noRich {
+		if fn == nil {
+			return e
+		}
+		e.own().richState = &richState{}
+	}
+	e.onLink = fn
+	return e
+}
+func (e *Element) Bounds() Rect { return e.rect }
 func (e *Element) Refresh() {
 	if e.view != nil {
 		clear(e.view.rowLabels)
@@ -927,10 +1078,56 @@ func (e *Element) Refresh() {
 
 func (e *Element) paintPadding(scale float32) int {
 	padding := float32(3)
-	if e.style.card {
+	if e.style.has(styleCard) {
 		padding = CardShadowHeight
 	}
 	return max(4, int(math.Ceil(float64(padding*scale))))
+}
+
+// The visible rows keep the nodes alive. These keys are only used for
+// equality, never converted back to pointers or retained across rebuilds.
+type treeNodeSet []uintptr
+
+func (s treeNodeSet) insert(node *TreeNode) bool {
+	key := uintptr(unsafe.Pointer(node))
+	mask := len(s) - 1
+	// Mix the aligned addresses before indexing the power-of-two table.
+	i := int(uint64(key)*0x9e3779b97f4a7c15>>32) & mask
+	for s[i] != 0 {
+		if s[i] == key {
+			return false
+		}
+		i = (i + 1) & mask
+	}
+	s[i] = key
+	return true
+}
+
+// Use a wider intermediate so even large tables on 32-bit platforms
+// have the same 65% load limit.
+func treeNodeLimit(slots int) int { return int(int64(slots) * 13 / 20) }
+
+func (s *treeNodeSet) add(rows []treeRow, node *TreeNode, remaining int) bool {
+	if len(rows) < 32 {
+		for _, row := range rows {
+			if row.node == node {
+				return false
+			}
+		}
+		return true
+	}
+	if len(rows) >= treeNodeLimit(len(*s)) {
+		// Include known siblings in the estimate and keep load at most 65%.
+		size := max(64, len(*s)*2)
+		for treeNodeLimit(size) < len(rows)+remaining {
+			size *= 2
+		}
+		*s = make(treeNodeSet, size)
+		for _, row := range rows {
+			s.insert(row.node)
+		}
+	}
+	return s.insert(node)
 }
 
 func (e *Element) rebuildTree() {
@@ -939,14 +1136,13 @@ func (e *Element) rebuildTree() {
 	if cap(rows) < len(e.tree) {
 		rows = make([]treeRow, 0, len(e.tree))
 	}
-	seen := make(map[*TreeNode]struct{}, len(e.tree))
+	var seen treeNodeSet
 	var walk func([]*TreeNode, int)
 	walk = func(nodes []*TreeNode, depth int) {
-		for _, n := range nodes {
-			if _, duplicate := seen[n]; n == nil || duplicate {
+		for i, n := range nodes {
+			if n == nil || !seen.add(rows, n, len(nodes)-i) {
 				panic("ui: tree nodes must be non-nil and have one parent")
 			}
-			seen[n] = struct{}{}
 			rows = append(rows, treeRow{n, depth})
 			if e.expanded[n] {
 				rows = slices.Grow(rows, len(n.Children))

@@ -81,7 +81,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 		}
 		for child := e; child.parent != nil; child = child.parent {
 			for _, sibling := range child.parent.children {
-				if sibling != child && !sibling.hidden && sibling.clip.pixels(v.scale).Inset(-sibling.paintPadding(v.scale)).Overlaps(r) {
+				if sibling != child && !sibling.has(flagHidden) && sibling.clip.pixels(v.scale).Inset(-sibling.paintPadding(v.scale)).Overlaps(r) {
 					return
 				}
 			}
@@ -107,7 +107,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 		v.hoveredRow = -1
 	}
 	e.scroll = next
-	localLayout := clean && e.scrollable && len(e.children) == 1 && !e.children[0].hidden
+	localLayout := clean && e.has(flagScrollable) && len(e.children) == 1 && !e.children[0].has(flagHidden)
 	exactShift := true
 	if localLayout {
 		s := &e.style
@@ -116,7 +116,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 		e.children[0].layoutY = -next
 		v.moveLayout(e.children[0], inner.Y-next, e.clip.intersect(inner))
 	}
-	v.invalidate(e, e.scrollable && !localLayout)
+	v.invalidate(e, e.has(flagScrollable) && !localLayout)
 	editor := e.kind == kEditor && v.preedit == "" && v.theme.Raised.A == 255 && !(v.focused == e && e.cursor != e.anchor)
 	if editor && v.focused == e {
 		newCaret = v.caretPixelRect(e)
@@ -127,7 +127,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 			v.scrollCheck = e
 			v.scrollCopyOK = scrollCopySafe(e)
 		}
-		opaque = exactShift && (e.style.bgSet && e.style.bg.A == 255 || e == v.root && v.theme.Background.A == 255) && v.scrollCopyOK
+		opaque = exactShift && (e.style.has(styleBgSet) && e.style.bg.A == 255 || e == v.root && v.theme.Background.A == 255) && v.scrollCopyOK
 	}
 	if !clean || !opaque || v.dialog != nil || v.popup != nil || v.popover.content != nil || v.toastCount != 0 || v.tip.shown {
 		return
@@ -157,7 +157,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 		// Keep rounded corners in narrow side bands instead of repainting
 		// full-width margins above and below the copied rows.
 		flat := e.style.radius == 0 || (e == v.root && v.theme.Background == v.theme.Surface &&
-			e.style.tone == standardTone && !e.style.card && !e.style.bgSet && !e.style.borderSet &&
+			e.style.tone == standardTone && !e.style.has(styleCard) && !e.style.has(styleBgSet) && !e.style.has(styleBorderSet) &&
 			!(v.focusVisible && v.focused == e))
 		if !flat {
 			r.Min.X += margin
@@ -191,7 +191,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 	}
 	for child := e; child.parent != nil; child = child.parent {
 		for _, sibling := range child.parent.children {
-			if sibling != child && !sibling.hidden && sibling.clip.pixels(v.scale).Inset(-sibling.paintPadding(v.scale)).Overlaps(r) {
+			if sibling != child && !sibling.has(flagHidden) && sibling.clip.pixels(v.scale).Inset(-sibling.paintPadding(v.scale)).Overlaps(r) {
 				return
 			}
 		}
@@ -208,7 +208,7 @@ func (v *view) scrollRows(e *Element, next float32) {
 
 func scrollCopySafeChildren(e *Element) bool {
 	for _, child := range e.children {
-		if !child.hidden && !scrollCopySafe(child) {
+		if !child.has(flagHidden) && !scrollCopySafe(child) {
 			return false
 		}
 	}

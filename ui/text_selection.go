@@ -30,7 +30,7 @@ type textSelection struct {
 }
 
 func visitSelectionLabels(e *Element, visit func(*Element)) {
-	if e.hidden {
+	if e.has(flagHidden) {
 		return
 	}
 	if (e.kind == kText || e.kind == kRichText) && e.text != "" {
@@ -116,16 +116,21 @@ func (v *view) appendSelectionRuns(s *textSelection, e *Element, start int) {
 		s.runs = append(s.runs, selectionRun{e, rect, text, start, bold})
 		start += len(text)
 	}
+	if e.has(flagPlainMarkdown) {
+		w, h := v.text.Measure(e.text, font, e.style.has(styleBold))
+		add(e.text, Rect{0, 0, w, h}, e.style.has(styleBold))
+		return
+	}
 	if e.kind == kRichText {
 		if layout := e.richWrap; layout != nil {
 			for _, run := range layout.runs {
-				add(run.text, run.rect, e.spans[run.span].Bold || e.style.bold)
+				add(run.text, run.rect, e.spans[run.span].Bold || e.style.has(styleBold))
 			}
 			return
 		}
 		var x float32
 		for _, span := range e.spans {
-			bold := span.Bold || e.style.bold
+			bold := span.Bold || e.style.has(styleBold)
 			w, h := v.text.Measure(span.Text, font, bold)
 			add(span.Text, Rect{x, 0, w, h}, bold)
 			x += w
@@ -133,14 +138,14 @@ func (v *view) appendSelectionRuns(s *textSelection, e *Element, start int) {
 		return
 	}
 	lines := v.labelText(e)
-	_, height := v.text.Measure(lines, font, e.style.bold)
-	_, lineH := v.text.Measure("Ag", font*v.scale, e.style.bold)
+	_, height := v.text.Measure(lines, font, e.style.has(styleBold))
+	_, lineH := v.text.Measure("Ag", font*v.scale, e.style.has(styleBold))
 	lineH /= v.scale
 	y := (e.rect.H - height) / 2
 	origin := start
 	for line := range strings.SplitSeq(lines, "\n") {
-		w, _ := v.text.Measure(line, font*v.scale, e.style.bold)
-		add(line, Rect{0, y, w / v.scale, lineH}, e.style.bold)
+		w, _ := v.text.Measure(line, font*v.scale, e.style.has(styleBold))
+		add(line, Rect{0, y, w / v.scale, lineH}, e.style.has(styleBold))
 		if offset := start - origin; offset < len(e.text) && e.text[offset] == '\n' {
 			start++ // A soft wrap draws a newline without adding it to the copied text.
 		}

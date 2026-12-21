@@ -29,10 +29,13 @@ type delayer interface {
 // Tooltip shows s next to the element after the pointer rests on it. Elements
 // without their own tooltip inside it show the nearest ancestor's.
 func (e *Element) Tooltip(s string) *Element {
+	if e.widget == nil {
+		e.widget = &noWidget
+	}
 	if e.tooltip == s {
 		return e
 	}
-	e.tooltip = s
+	e.own().tooltip = s
 	if v := e.view; v != nil && v.tip.target == e && v.tip.shown {
 		v.hideTip()
 		if s != "" {
@@ -43,7 +46,7 @@ func (e *Element) Tooltip(s string) *Element {
 }
 
 func tooltipAt(e *Element, x, y float32) *Element {
-	if e.hidden || !e.clip.contains(x, y) {
+	if e.has(flagHidden) || !e.clip.contains(x, y) {
 		return nil
 	}
 	for i := len(e.children) - 1; i >= 0; i-- {

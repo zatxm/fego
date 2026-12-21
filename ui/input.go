@@ -81,20 +81,20 @@ func (e *Element) interactive() bool {
 	case kVirtualRow:
 		return e.parent != nil && e.parent.virtual.selectable(int(e.rowIndex))
 	}
-	return e.selectableText || e.onClick != nil || e.onLink != nil || e.onPoint != nil
+	return e.has(flagSelectableText|flagMarkdownTarget) || e.onClick != nil || e.onLink != nil || e.onPoint != nil
 }
 func hit(e *Element, x, y float32) *Element {
-	if target := pointerTarget(e, x, y); target != nil && !target.disabled {
+	if target := pointerTarget(e, x, y); target != nil && !target.has(flagDisabled) {
 		return target
 	}
 	return nil
 }
 
 func pointerTarget(e *Element, x, y float32) *Element {
-	if e.hidden || !e.clip.contains(x, y) {
+	if e.has(flagHidden) || !e.clip.contains(x, y) {
 		return nil
 	}
-	if e.disabled && e.rect.contains(x, y) {
+	if e.has(flagDisabled) && e.rect.contains(x, y) {
 		return e // A disabled child blocks its clickable parent at this position.
 	}
 	for i := len(e.children) - 1; i >= 0; i-- {
@@ -103,7 +103,7 @@ func pointerTarget(e *Element, x, y float32) *Element {
 		}
 	}
 	if e.style.tone == groupSurface {
-		if c := e.captionControl(); c != nil && !c.disabled && y < floatingFrame(e.rect).Y {
+		if c := e.captionControl(); c != nil && !c.has(flagDisabled) && y < floatingFrame(e.rect).Y {
 			return c
 		}
 	}
@@ -113,7 +113,7 @@ func pointerTarget(e *Element, x, y float32) *Element {
 	return nil
 }
 func scrollHit(e *Element, x, y float32) *Element {
-	if e.hidden || e.disabled || !e.clip.contains(x, y) {
+	if e.has(flagHidden) || e.has(flagDisabled) || !e.clip.contains(x, y) {
 		return nil
 	}
 	for i := len(e.children) - 1; i >= 0; i-- {
@@ -121,7 +121,7 @@ func scrollHit(e *Element, x, y float32) *Element {
 			return child
 		}
 	}
-	if e.scrollable || e.kind == kList || e.kind == kTable || e.kind == kTree || e.kind == kVirtualList || e.multiline {
+	if e.has(flagScrollable) || e.kind == kList || e.kind == kTable || e.kind == kTree || e.kind == kVirtualList || e.multiline {
 		return e
 	}
 	return nil
@@ -130,7 +130,7 @@ func elementCursor(e *Element) string {
 	if e == nil || e.kind == kVirtualList && e.onClick == nil {
 		return "default"
 	}
-	if e.kind == kInput || e.kind == kEditor || e.selectableText {
+	if e.kind == kInput || e.kind == kEditor || e.has(flagSelectableText) {
 		return "text"
 	}
 	return "pointer"
@@ -247,7 +247,7 @@ func (v *view) input(ev fego.Event) {
 			}
 		}
 		if e := v.pressed; e != nil {
-			if e.selectableText && v.textSelect != nil {
+			if e.has(flagSelectableText) && v.textSelect != nil {
 				v.extendTextSelection(x, y)
 			} else if e.kind == kSlider {
 				v.slide(e, x)
@@ -284,7 +284,7 @@ func (v *view) input(ev fego.Event) {
 			v.focus(e)
 		}
 		if e != nil {
-			if e.selectableText {
+			if e.has(flagSelectableText) {
 				v.beginTextSelection(e, x, y, ev.Shift)
 			}
 			if e.kind == kEditor {
@@ -367,7 +367,7 @@ func (v *view) input(ev fego.Event) {
 				}
 				break
 			}
-			if e.selectableText && v.textSelect != nil {
+			if e.has(flagSelectableText) && v.textSelect != nil {
 				v.extendTextSelection(x, y)
 				if v.textSelect.anchor != v.textSelect.caret {
 					return
@@ -395,7 +395,7 @@ func (v *view) input(ev fego.Event) {
 		}
 		e := scrollHit(root, x, y)
 		for e != nil {
-			if e.scrollable || e.kind == kList || e.kind == kTable || e.kind == kTree || e.kind == kVirtualList || e.multiline {
+			if e.has(flagScrollable) || e.kind == kList || e.kind == kTable || e.kind == kTree || e.kind == kVirtualList || e.multiline {
 				delta := ev.DY / scale
 				if next := max(0, min(e.maxScroll(), e.scroll+delta)); next != e.scroll {
 					v.scrollRows(e, next)
@@ -433,7 +433,7 @@ func (v *view) input(ev fego.Event) {
 		if e == nil || !v.available(e) {
 			return
 		}
-		if e.selectableText && v.textSelectionKey(e, ev) {
+		if e.has(flagSelectableText) && v.textSelectionKey(e, ev) {
 			return
 		}
 		if e.kind == kInput || e.kind == kEditor {
@@ -561,7 +561,7 @@ func (e *Element) rowPixels(row int, scale float32) image.Rectangle {
 }
 
 func scrollbar(e *Element) (track, thumb Rect) {
-	if !e.scrollable && e.kind != kVirtualList && e.kind != kEditor && e.inputWrap == nil && !(e.multiline && e.readOnly) && e.rowCount() == 0 {
+	if !e.has(flagScrollable) && e.kind != kVirtualList && e.kind != kEditor && e.inputWrap == nil && !(e.multiline && e.readOnly) && e.rowCount() == 0 {
 		return
 	}
 	header := e.headerHeight()
@@ -615,8 +615,8 @@ func (v *view) focus(e *Element) {
 		}
 		v.invalidate(e, false)
 		// Clicking text in the middle of a long message must not scroll it away.
-		for parent := e.parent; parent != nil && (!e.selectableText || v.focusVisible); parent = parent.parent {
-			if !parent.scrollable {
+		for parent := e.parent; parent != nil && (!e.has(flagSelectableText) || v.focusVisible); parent = parent.parent {
+			if !parent.has(flagScrollable) {
 				continue
 			}
 			top := parent.rect.Y + parent.style.padding[0]
@@ -650,7 +650,7 @@ func (v *view) available(e *Element) bool {
 	}
 	var root *Element
 	for p := e; p != nil; p = p.parent {
-		if p.hidden || p.disabled || p.view != v {
+		if p.has(flagHidden) || p.has(flagDisabled) || p.view != v {
 			return false
 		}
 		root = p
@@ -670,7 +670,7 @@ func (v *view) focusNext(back bool) {
 	var list []*Element
 	var walk func(*Element)
 	walk = func(e *Element) {
-		if e.hidden || e.disabled || (e.kind == kVirtualRow && (e.clip.W <= 0 || e.clip.H <= 0)) {
+		if e.has(flagHidden) || e.has(flagDisabled) || (e.kind == kVirtualRow && (e.clip.W <= 0 || e.clip.H <= 0)) {
 			return
 		}
 		if e.interactive() {
@@ -771,7 +771,7 @@ func (v *view) activate(e *Element, x, y float32) {
 		}
 		left := e.rect.X
 		for _, sp := range e.spans {
-			w, _ := v.text.Measure(sp.Text, v.font(e), sp.Bold || e.style.bold)
+			w, _ := v.text.Measure(sp.Text, v.font(e), sp.Bold || e.style.has(styleBold))
 			if x >= left && x < left+w && sp.Link != "" && e.onLink != nil {
 				e.onLink(sp.Link)
 				break
@@ -994,7 +994,7 @@ func (v *view) textPosition(e *Element, x, y float32) int {
 			return utf8.RuneCountInString(e.text)
 		}
 		line := lines[row]
-		return line.rune + v.text.Hit(e.text[line.start:line.end], font*v.scale, e.style.bold, (x-inner.X)*v.scale)
+		return line.rune + v.text.Hit(e.text[line.start:line.end], font*v.scale, e.style.has(styleBold), (x-inner.X)*v.scale)
 	}
 	hitX := (x - inner.X + e.scrollX) * v.scale
 	if e.kind == kEditor || (e.kind == kInput && e.multiline && e.inputWrap == nil) {

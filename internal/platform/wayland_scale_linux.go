@@ -66,7 +66,7 @@ func (w *waylandWindow) configureSize() {
 		ctx := w.graphics.renderer.ctx.(*eglContext)
 		wlEGL.resize(ctx.native, int32(pixels.X), int32(pixels.Y), 0, 0)
 	}
-	w.decorDirty = true
+	w.decorDirty = decorFull
 	wlRequest(w.shell, xdgSurfaceSetWindowGeometry, 0, 0, uintptr(logical.X), uintptr(logical.Y))
 	opaque := wlNew(w.b.compositor, wlCompositorCreateRegion, "wl_region", 0)
 	if opaque != 0 {

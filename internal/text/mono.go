@@ -8,22 +8,34 @@ import (
 	"golang.org/x/image/font/sfnt"
 )
 
-var monoFonts = sync.OnceValue(func() [2]*source {
-	var result [2]*source
-	for weight, data := range [][]byte{gomono.TTF, gomonobold.TTF} {
-		f, err := sfnt.Parse(data)
-		if err != nil {
-			panic(err) // Both faces are compiled into the executable.
-		}
-		result[weight] = &source{font: f, name: "Go Mono"}
+var monoRegular = sync.OnceValue(func() *source {
+	f, err := sfnt.Parse(gomono.TTF)
+	if err != nil {
+		panic(err) // Compiled into the executable.
 	}
-	return result
+	return &source{font: f, name: "Go Mono"}
 })
 
+var monoBold = sync.OnceValue(func() *source {
+	f, err := sfnt.Parse(gomonobold.TTF)
+	if err != nil {
+		panic(err) // Compiled into the executable.
+	}
+	return &source{font: f, name: "Go Mono"}
+})
+
+func monoFont(weight int) *source {
+	if weight == 1 {
+		return monoBold()
+	}
+	return monoRegular()
+}
+
 // NewMonospace uses Go Mono with the same CJK and symbol fallback as New.
+// Each weight is parsed lazily on first use.
 func NewMonospace() *System {
 	s := New()
-	s.regular = monoFonts()
+	s.mono = true
 	return s
 }
 

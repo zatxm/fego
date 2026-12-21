@@ -225,7 +225,7 @@ func (v *view) layoutPagination(bar *Element, r, clip Rect) {
 	statusW, statusH := v.measure(status)
 	var navW, dotsW float32
 	for _, child := range navigation {
-		if !child.hidden {
+		if !child.has(flagHidden) {
 			w, _ := v.measure(child)
 			navW += w + gap
 			if child.pagination == pageDots {
@@ -250,7 +250,7 @@ func (v *view) layoutPagination(bar *Element, r, clip Rect) {
 	}
 	clip = clip.intersect(r)
 	for _, child := range navigation {
-		if child.hidden || hideDots && child.pagination == pageDots {
+		if child.has(flagHidden) || hideDots && child.pagination == pageDots {
 			v.layout(child, Rect{}, Rect{})
 			continue
 		}
@@ -277,12 +277,12 @@ func (v *view) paintPageButton(p *Painter, button *Element, r Rect, ink, border 
 
 	if button.pagination == pageNumber || button.pagination == pageJump {
 		font := v.font(button)
-		width, height := p.Measure(button.text, font, button.style.bold)
+		width, height := p.Measure(button.text, font, button.style.has(styleBold))
 		x := r.X + (r.W-width)/2
 		if button.pagination == pageJump {
 			x = r.X + r.W - width - 1
 		}
-		p.Label(button.text, x, r.Y+(r.H-height)/2, font, ink, button.style.bold)
+		p.Label(button.text, x, r.Y+(r.H-height)/2, font, ink, button.style.has(styleBold))
 		return
 	}
 

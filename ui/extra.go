@@ -51,7 +51,7 @@ func Calendar(date time.Time) *CalendarView {
 			}
 		}).Height(32).Radius(6)
 		button.style.button = dayButton
-		button.own().onNavigate = func(key string) {
+		button.ownCanvas().onNavigate = func(key string) {
 			var days int
 			switch key {
 			case "ArrowLeft":
@@ -92,14 +92,14 @@ func (c *CalendarView) SetDate(date time.Time) *CalendarView {
 	if c.selectedDay != index {
 		if c.selectedDay >= 0 {
 			previous := c.days[c.selectedDay]
-			previous.primary = false
+			previous.flags &^= flagPrimary
 			if c.view != nil {
 				c.view.repaint(previous, false)
 			}
 		}
 		c.selectedDay = index
 		selected := c.days[index]
-		selected.primary = true
+		selected.flags |= flagPrimary
 		if c.view != nil {
 			c.view.repaint(selected, false)
 		}
@@ -124,8 +124,8 @@ func (c *CalendarView) showMonth(month time.Time) {
 		}
 		button.text = strconv.Itoa(date.Day())
 		button.label = date.Format("2006-01-02")
-		button.primary = sameDate(c.date, date)
-		if button.primary {
+		button.setFlag(flagPrimary, sameDate(c.date, date))
+		if button.has(flagPrimary) {
 			c.selectedDay = i
 		}
 	}
@@ -166,7 +166,7 @@ func DatePicker(date time.Time) *DateField {
 	d.Input = TextInput("").Placeholder("YYYY-MM-DD").Label("Date").Grow(1)
 	d.Calendar = Calendar(date)
 	d.Calendar.Hidden(true)
-	d.Calendar.style.card = true
+	d.Calendar.style.flags |= styleCard
 	anchor := InputGroup(d.Input, nil, nil)
 	toggle := iconButton(calendarIcon, "Choose date", func() {
 		if v := anchor.view; v != nil {
@@ -266,8 +266,13 @@ func NumberInput(value, minimum, maximum, step float64) *NumberField {
 	})
 	return n.SetValue(value)
 }
-func finite(value float64) bool         { return !math.IsNaN(value) && !math.IsInf(value, 0) }
-func formatNumber(value float64) string { return strconv.FormatFloat(value, 'g', -1, 64) }
+func finite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
+func formatNumber(value float64) string {
+	if iv := int(value); float64(iv) == value && iv >= 0 && iv < 100 && !math.Signbit(value) {
+		return strconv.Itoa(iv)
+	}
+	return strconv.FormatFloat(value, 'g', -1, 64)
+}
 func (n *NumberField) increment(direction int) {
 	// Add the displayed decimal values, rather than exposing binary float noise.
 	step := n.step
@@ -386,7 +391,7 @@ func ComboBox(options []string, value string) *ComboBoxView {
 	c.noMatches = Text("No suggestions").FontSize(13).Muted().Padding(8).Hidden(true)
 	c.panel = Card(c.Choices, c.noMatches).Gap(0).Padding(4).Radius(8).Hidden(true)
 	toggle := iconButton(chevronDown, "Show choices", func() {
-		if !c.panel.hidden {
+		if !c.panel.has(flagHidden) {
 			c.hideChoices()
 			return
 		}
@@ -395,11 +400,11 @@ func ComboBox(options []string, value string) *ComboBoxView {
 	c.anchor = InputGroup(c.Input, nil, toggle)
 	c.Children(c.anchor)
 	c.Input.OnChange(func(text string) { c.change(text); c.filter(text) })
-	c.Input.own().onNavigate = func(key string) {
-		if c.panel.hidden {
+	c.Input.ownCanvas().onNavigate = func(key string) {
+		if c.panel.has(flagHidden) {
 			c.filter(c.Input.Text())
 		}
-		if !c.Choices.hidden {
+		if !c.Choices.has(flagHidden) {
 			next := c.Choices.Selected() + 1
 			if key == "ArrowUp" {
 				next = c.Choices.Selected() - 1
@@ -410,7 +415,7 @@ func ComboBox(options []string, value string) *ComboBoxView {
 		}
 	}
 	c.Input.OnSubmit(func() {
-		if !c.panel.hidden && c.Choices.Selected() >= 0 {
+		if !c.panel.has(flagHidden) && c.Choices.Selected() >= 0 {
 			if choose := c.Choices.onSelect; choose != nil {
 				choose(c.Choices.Selected())
 			}

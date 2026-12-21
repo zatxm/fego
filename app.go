@@ -202,7 +202,7 @@ func (a *Application) dispatch() {
 	}
 	clear(q)
 	a.mu.Lock()
-	if !a.stopped {
+	if !a.stopped && cap(q) <= 64 {
 		a.spareQueue = q[:0]
 	}
 	a.mu.Unlock()
@@ -616,7 +616,11 @@ func (w *Window) scheduleFrameTick() {
 	}
 	if !hasActive {
 		clear(w.frames)
-		w.frames = w.frames[:0]
+		if cap(w.frames) > 16 {
+			w.frames = nil
+		} else {
+			w.frames = w.frames[:0]
+		}
 		return
 	}
 	delay := 16 * time.Millisecond
@@ -803,6 +807,7 @@ func (w *Window) destroy() {
 	}
 	w.onReady = nil
 	w.onClose = nil
+	w.paintPending = nil
 	if w.view != nil {
 		w.view.Close()
 		w.view = nil

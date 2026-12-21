@@ -82,11 +82,11 @@ func (w *waylandWindow) newGPUContext() (glContext, error) {
 	if egl.bindAPI(0x30a2) == 0 {
 		return nil, errors.New("EGL OpenGL API unavailable")
 	}
-	// EGL_ALPHA_SIZE keeps the rounded corners transparent after swapping.
-	attributes := [...]int32{0x3033, 4, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038}
-	var config uintptr
-	var count int32
-	if egl.chooseConfig(display, &attributes[0], &config, 1, &count) == 0 || count == 0 {
+	config, err := chooseEGLWindowConfig(display, nil)
+	if err != nil {
+		return nil, err
+	}
+	if config == 0 {
 		return nil, errors.New("no Wayland EGL window config")
 	}
 	contextAttributes := [...]int32{0x3098, 3, 0x30fb, 3, 0x30fd, 1, 0x3038}
@@ -133,7 +133,7 @@ func (w *waylandWindow) SetGPUEnabled(enabled bool) bool {
 	if was {
 		w.stopFrame()
 		w.shownFrame = false
-		w.decorDirty = true
+		w.decorDirty = decorFull
 	}
 	return was
 }
@@ -153,13 +153,19 @@ func (w *waylandWindow) AwaitGPU() bool {
 	w.stopFrame()
 	w.releaseBuffers()
 	w.shownFrame = false
-	w.decorDirty = true
+	w.decorDirty = decorFull
 	return true
 }
 
 func (w *waylandWindow) closeGPU() {
 	w.graphics.close()
-	w.gpuDecor, w.gpuUpload = image.RGBA{}, image.RGBA{}
+	w.releaseGPUDecor()
+	w.gpuUpload = image.RGBA{}
+}
+
+func (w *waylandWindow) releaseGPUDecor() {
+	w.gpuDecor = image.RGBA{}
+	w.gpuDecorIdleAt = time.Time{}
 }
 
 func (w *waylandWindow) SetFragmentShader(source string) error {
@@ -170,28 +176,37 @@ func (w *waylandWindow) SetFragmentShader(source string) error {
 	return nil
 }
 
+func (w *waylandWindow) uploadDecor(upload func(*image.RGBA)) {
+	for _, r := range w.decorBands() {
+		if r.Empty() {
+			continue
+		}
+		n := r.Dx() * r.Dy() * 4
+		if cap(w.gpuDecor.Pix) < n {
+			w.gpuDecor.Pix = make([]byte, n)
+		}
+		w.gpuDecor.Pix = w.gpuDecor.Pix[:n]
+		w.gpuDecor.Rect, w.gpuDecor.Stride = r, r.Dx()*4
+		w.paintDecorPixels(&w.gpuDecor)
+		upload(&w.gpuDecor)
+	}
+	w.decorDirty = decorClean
+	// Reuse a typical title bar across hover and press events.
+	if w.serverDecor || cap(w.gpuDecor.Pix) > 256<<10 {
+		w.releaseGPUDecor()
+	} else if w.gpuDecor.Pix != nil {
+		w.gpuDecorIdleAt = time.Now().Add(250 * time.Millisecond)
+	}
+}
+
 func (w *waylandWindow) PresentGPURegions(_ image.Point, paint func(func(*image.RGBA))) bool {
 	if !w.GPUActive() {
 		return false
 	}
 	w.scheduleFrame()
 	ok := w.graphics.presentRegions(w.pixels, func(upload func(*image.RGBA)) {
-		if w.decorDirty {
-			for _, r := range w.decorBands() {
-				if r.Empty() {
-					continue
-				}
-				n := r.Dx() * r.Dy() * 4
-				if cap(w.gpuDecor.Pix) < n {
-					w.gpuDecor.Pix = make([]byte, n)
-				}
-				w.gpuDecor.Pix = w.gpuDecor.Pix[:n]
-				w.gpuDecor.Rect, w.gpuDecor.Stride = r, r.Dx()*4
-				w.paintDecorPixels(&w.gpuDecor)
-				upload(&w.gpuDecor)
-			}
-			w.decorDirty = false
-			w.gpuDecor = image.RGBA{}
+		if w.decorDirty != decorClean {
+			w.uploadDecor(upload)
 		}
 		paint(func(img *image.RGBA) {
 			w.gpuUpload = *img

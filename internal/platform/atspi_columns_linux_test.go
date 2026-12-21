@@ -11,7 +11,10 @@ import (
 )
 
 func TestATSPISnapshotColumnsStayImmutable(t *testing.T) {
-	if bytes := unsafe.Sizeof(atspiNodeMeta{}) + unsafe.Sizeof(atspiNodeText{}) + unsafe.Sizeof(image.Rectangle{}) + unsafe.Sizeof(atspiNodeState{}); bytes > unsafe.Sizeof(AccessNode{}) {
+	if unsafe.Sizeof(atspiBounds{}) != 16 || unsafe.Sizeof(atspiNodeState{}) != 24 {
+		t.Fatal("unexpected bounds or state size", unsafe.Sizeof(atspiBounds{}), unsafe.Sizeof(atspiNodeState{}))
+	}
+	if bytes := unsafe.Sizeof(atspiNodeMeta{}) + unsafe.Sizeof(atspiNodeText{}) + unsafe.Sizeof(atspiBounds{}) + unsafe.Sizeof(atspiNodeState{}); bytes > unsafe.Sizeof(AccessNode{}) {
 		t.Fatal("snapshot columns increased per-node retained storage", bytes)
 	}
 	a := &atspiBridge{}
@@ -45,10 +48,10 @@ func TestATSPISnapshotColumnsStayImmutable(t *testing.T) {
 		if step > 0 && step < 4 && &current.nodes[0] != &prior.nodes[0] {
 			t.Fatal("value-only update copied unchanged base nodes")
 		}
-		if step == 2 && &current.text[0] != &prior.text[0] {
+		if step == 2 && &current.text.chunk(0)[0] != &prior.text.chunk(0)[0] {
 			t.Fatal("geometry update copied unchanged text")
 		}
-		if step == 3 && (&current.text[0] != &prior.text[0] || &current.bounds[0] != &prior.bounds[0]) {
+		if step == 3 && (&current.text.chunk(0)[0] != &prior.text.chunk(0)[0] || &current.bounds.chunk(0)[0] != &prior.bounds.chunk(0)[0]) {
 			t.Fatal("state update copied unchanged columns")
 		}
 		if step == 4 && &current.nodes[0] == &prior.nodes[0] {
@@ -78,9 +81,83 @@ func TestATSPISnapshotColumnsStayImmutable(t *testing.T) {
 	}
 }
 
-func TestATSPISnapshotColumnsConcurrentReaders(t *testing.T) {
+func TestATSPISnapshotSingleNodeChunks(t *testing.T) {
 	a := &atspiBridge{}
-	nodes := []AccessNode{{ID: 1, Role: "input", Label: "a", Value: "a", Bounds: image.Rect(0, 0, 10, 10)}}
+	nodes := make([]AccessNode, 3*atspiChunkSize+1)
+	for i := range nodes {
+		nodes[i] = AccessNode{ID: uint64(i + 1), Parent: atspiWindow, Role: "input", Value: "before", Bounds: image.Rect(-10, i, 10, i+1)}
+	}
+	publish := func() *atspiTree {
+		a.update("title", image.Rect(0, 0, 400, 300), image.Point{}, nodes)
+		return a.tree.Load()
+	}
+	old := publish()
+	// Include both sides of a chunk boundary and the short final chunk.
+	for _, index := range []int{atspiChunkSize - 3, atspiChunkSize - 2, len(nodes) - 1, atspiChunkSize - 2} {
+		before := nodes[index]
+		n := &nodes[index]
+		n.Value += "!"
+		n.Bounds = n.Bounds.Add(image.Pt(-1, -1))
+		n.Focused = !n.Focused
+		n.Caret, n.SelectionStart, n.SelectionEnd = -1, 1, 3
+		current := publish()
+		for k := range 4 {
+			changed := k == (index+2)/atspiChunkSize
+			if (&current.text.chunk(k)[0] != &old.text.chunk(k)[0]) != changed ||
+				(&current.bounds.chunk(k)[0] != &old.bounds.chunk(k)[0]) != changed ||
+				(&current.states.chunk(k)[0] != &old.states.chunk(k)[0]) != changed {
+				t.Fatalf("incorrect chunk sharing at chunk %d for node %d", k, index)
+			}
+		}
+		if got, ok := old.node(n.ID); !ok || got != before {
+			t.Fatalf("old node changed: %+v", got)
+		}
+		for _, want := range nodes {
+			if got, ok := current.node(want.ID); !ok || got != want {
+				t.Fatalf("node after partial update: got %+v, want %+v", got, want)
+			}
+		}
+		if current != publish() {
+			t.Fatal("unchanged chunked snapshot was replaced")
+		}
+		old = current
+	}
+
+	// Dirty counts are independent per column, and exactly half stays chunked.
+	for i := range 3 {
+		nodes[i*atspiChunkSize].Label = "changed"
+		if i < 2 {
+			nodes[i*atspiChunkSize].Checked = true
+		}
+	}
+	bulk := publish()
+	if len(bulk.text.flat) != len(nodes)+2 || bulk.text.chunks != nil || bulk.states.flat != nil || len(bulk.states.chunks) != 4 {
+		t.Fatal("incorrect bulk update threshold")
+	}
+	for k := range 4 {
+		if &bulk.bounds.chunk(k)[0] != &old.bounds.chunk(k)[0] || (&bulk.states.chunk(k)[0] == &old.states.chunk(k)[0]) != (k >= 2) {
+			t.Fatalf("unrelated bulk update copied the wrong chunk %d", k)
+		}
+	}
+	for _, want := range nodes {
+		if got, ok := bulk.node(want.ID); !ok || got != want {
+			t.Fatalf("node after bulk update: got %+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestATSPISnapshotColumnsConcurrentReaders(t *testing.T) {
+	for _, count := range []int{1, 2*atspiChunkSize + 1} {
+		testATSPISnapshotReaders(t, count)
+	}
+}
+
+func testATSPISnapshotReaders(t *testing.T, count int) {
+	a := &atspiBridge{}
+	nodes := make([]AccessNode, count)
+	for i := range nodes {
+		nodes[i] = AccessNode{ID: uint64(i + 1), Role: "input", Label: "a", Value: "a", Bounds: image.Rect(0, 0, 10, 10)}
+	}
 	a.update("title", image.Rect(0, 0, 100, 100), image.Point{}, nodes)
 	done := make(chan struct{})
 	var readers sync.WaitGroup
@@ -112,4 +189,38 @@ func TestATSPISnapshotColumnsConcurrentReaders(t *testing.T) {
 	}
 	close(done)
 	readers.Wait()
+}
+
+func TestATSPIPendingNodesShrinkAndRelease(t *testing.T) {
+	a := &atspiBridge{}
+	bounds := image.Rect(0, 0, 800, 600)
+	large := make([]AccessNode, 600)
+	for i := range large {
+		large[i] = AccessNode{ID: uint64(i + 1), Role: "text", Label: "cell"}
+	}
+	a.set("title", bounds, image.Point{}, large)
+	if cap(a.pending.nodes) < 600 {
+		t.Fatalf("pending nodes cap = %d, want >= 600", cap(a.pending.nodes))
+	}
+	// Shrinking to a small tree must compact pending storage.
+	a.set("title", bounds, image.Point{}, large[:4])
+	if cap(a.pending.nodes) > 64 || len(a.pending.nodes) != 4 {
+		t.Fatalf("shrunk pending nodes len=%d cap=%d", len(a.pending.nodes), cap(a.pending.nodes))
+	}
+	// Publishing a large pending buffer must release it once committed.
+	a.set("title", bounds, image.Point{}, large)
+	snap := a.current()
+	if len(snap.nodes) != len(large)+2 {
+		t.Fatalf("published snapshot nodes = %d", len(snap.nodes))
+	}
+	if a.pending.nodes != nil {
+		t.Fatalf("current() retained large pending buffer cap=%d", cap(a.pending.nodes))
+	}
+	// No-op stable update must not allocate dirty chunk tracking on the heap.
+	allocs := testing.AllocsPerRun(50, func() {
+		a.update("title", bounds, image.Point{}, large)
+	})
+	if allocs != 0 {
+		t.Fatalf("no-op stable update allocated %.0f times", allocs)
+	}
 }

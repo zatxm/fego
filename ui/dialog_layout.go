@@ -25,7 +25,7 @@ func (v *view) labelText(e *Element) string {
 func (v *view) reflowLabel(e *Element, width float32) {
 	w := e.wrap
 	size := v.font(e)
-	sameLayout := w.width == width && w.size == size && w.scale == v.scale && w.bold == e.style.bold
+	sameLayout := w.width == width && w.size == size && w.scale == v.scale && w.bold == e.style.has(styleBold)
 	if width <= 0 || sameLayout && w.source == e.text {
 		return
 	}
@@ -37,9 +37,9 @@ func (v *view) reflowLabel(e *Element, width float32) {
 		tail := len(w.lines) - start
 		w.lines = w.lines[:start] + v.wrapLabel(e.text[len(w.source)-tail:], width, size, w.bold)
 	} else {
-		w.lines = v.wrapLabel(e.text, width, size, e.style.bold)
+		w.lines = v.wrapLabel(e.text, width, size, e.style.has(styleBold))
 	}
-	w.width, w.size, w.scale, w.bold, w.source = width, size, v.scale, e.style.bold, e.text
+	w.width, w.size, w.scale, w.bold, w.source = width, size, v.scale, e.style.has(styleBold), e.text
 	if w.lines != previous {
 		v.reflowed = true
 	}
@@ -52,7 +52,8 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 	}
 	header, body := panel.children[0], panel.children[1]
 	clear(v.dialogLines)
-	body.scrollable, body.style.h = false, 0
+	body.flags &^= flagScrollable
+	body.style.h = 0
 	v.beginMeasurePass()
 	width := max(1, bounds.W-panel.style.padding[1]-panel.style.padding[3])
 	if len(panel.children) == 3 {
@@ -65,7 +66,7 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 				widest = max(widest, w)
 			}
 			bar.style.dir = grid
-			bar.style.columns = max(1, int((width+bar.style.gap)/(widest+bar.style.gap)))
+			bar.style.columns = max(1, int32((width+bar.style.gap)/(widest+bar.style.gap)))
 			v.beginMeasurePass()
 		}
 	}
@@ -84,7 +85,8 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 		available -= panel.style.gap + actionsH
 	}
 	if _, h := v.measure(body); body.growth(false) == 0 && h > available {
-		body.scrollable, body.style.h = true, max(1, available)
+		body.flags |= flagScrollable
+		body.style.h = max(1, available)
 		v.beginMeasurePass()
 	} else {
 		body.scroll = 0
@@ -93,19 +95,19 @@ func (v *view) fitDialog(bounds, screen Rect) Rect {
 }
 
 func (v *view) wrapDialogLabels(e *Element, right float32) {
-	if e.hidden {
+	if e.has(flagHidden) {
 		return
 	}
 	right = min(right, e.rect.X+e.rect.W)
-	if e.kind == kText {
+	if e.kind == kText && !e.has(flagPlainMarkdown) {
 		w := max(1, right-e.rect.X)
 		font := v.font(e)
 		width, size := v.labelFitMetrics(w, font)
-		if natural, _ := v.text.Measure(e.text, size, e.style.bold); natural > width {
+		if natural, _ := v.text.Measure(e.text, size, e.style.has(styleBold)); natural > width {
 			if v.dialogLines == nil {
 				v.dialogLines = make(map[*Element]string)
 			}
-			v.dialogLines[e] = v.wrapLabel(e.text, w, font, e.style.bold)
+			v.dialogLines[e] = v.wrapLabel(e.text, w, font, e.style.has(styleBold))
 		}
 		return
 	}

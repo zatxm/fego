@@ -6,15 +6,281 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/rand/v2"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/zatxm/fego/v26"
 )
+
+func TestElementSize(t *testing.T) {
+	t.Logf("Element=%d style=%d widget=%d richState=%d inputState=%d bytes",
+		unsafe.Sizeof(Element{}), unsafe.Sizeof(style{}), unsafe.Sizeof(widget{}),
+		unsafe.Sizeof(richState{}), unsafe.Sizeof(inputState{}))
+	if n := unsafe.Sizeof(Element{}); n > 240 {
+		t.Fatalf("Element size %d exceeds 240 bytes", n)
+	}
+	if n := unsafe.Sizeof(style{}); n > 80 {
+		t.Fatalf("style size %d exceeds 80 bytes", n)
+	}
+	if n := unsafe.Sizeof(widget{}); n > 208 {
+		t.Fatalf("widget size %d exceeds 208 bytes", n)
+	}
+}
+
+func TestOptionalCanvasState(t *testing.T) {
+	button, input := Button("Next", nil), TextInput("query")
+	for _, e := range []*Element{button, input, Text("label").Label("name"), RichText(), Progress(.5), Image(nil), Canvas(1, 1, nil)} {
+		if e.canvasState != &noCanvas {
+			t.Fatalf("kind %v allocated unused canvas state", e.kind)
+		}
+	}
+	img := Image(image.Opaque)
+	canvas := Canvas(1, 1, func(*Painter) {})
+	state := canvas.ownCanvas()
+	state.onHover = func(float32, float32) {}
+	button.ownCanvas().onNavigate = func(string) {}
+	input.ownCanvas().onNavigate = func(string) {}
+	if img.bitmap != image.Opaque || img.draw != nil || canvas.draw == nil || canvas.bitmap != nil ||
+		button.onNavigate == nil || input.onNavigate == nil || button.canvasState == input.canvasState ||
+		input.inputState == &noInput || canvas.ownCanvas() != state || !reflect.ValueOf(noCanvas).IsZero() {
+		t.Fatal("canvas fields must be private and preserve existing control state")
+	}
+}
+
+func TestOptionalWidgetState(t *testing.T) {
+	var zeroLabel, zeroTip Element
+	zeroLabel.Label("name")
+	zeroTip.Tooltip("hint")
+	if zeroLabel.label != "name" || zeroTip.tooltip != "hint" {
+		t.Fatal("label and tooltip setters failed on a zero element")
+	}
+	a, b := Text("a").Tooltip("").Label(""), Text("b")
+	if a.widget != &noWidget || b.widget != &noWidget {
+		t.Fatal("empty label or tooltip allocated private state")
+	}
+	a.Label("name").Tooltip("hint")
+	if a.label != "name" || a.tooltip != "hint" || a.richState != &noRich || a.inputState != &noInput {
+		t.Fatal("label and tooltip should only require base widget state")
+	}
+	a.Label("").Tooltip("").Placeholder("value").OnLink(func(string) {})
+	if a.label != "" || a.tooltip != "" || a.placeholder != "value" || a.onLink == nil ||
+		b.label != "" || b.tooltip != "" || b.placeholder != "" || b.onLink != nil {
+		t.Fatal("optional element setters leaked state")
+	}
+	rich, input := RichText(Span{Text: "rich"}), TextInput("entry")
+	if rich.inputState != &noInput || rich.richState == &noRich ||
+		input.inputState == &noInput || input.richState != &noRich {
+		t.Fatal("controls should only own their specialized state")
+	}
+}
+
+func TestPlainMarkdownMatchesSingleSpan(t *testing.T) {
+	const content = "One line 中文"
+	onLink := func(string) { t.Fatal("plain label opened a link") }
+	for _, scale := range []float32{1, 1.25, 2} {
+		plain := (markdownBlock{text: content}).element(onLink, false)
+		rich := RichText(Span{Text: content}).OnLink(onLink)
+		if plain.kind != kText || plain.widget != &noWidget || !plain.interactive() {
+			t.Fatal("plain Markdown did not retain lightweight text and hit testing")
+		}
+		// Stretch the height so centering the text would move its baseline.
+		got := newScrollScreen(View(Row(plain.Height(56))), scale, false)
+		want := newScrollScreen(View(Row(rich.Height(56))), scale, false)
+		if plain.rect != rich.rect || !bytes.Equal(got.img.Pix, want.img.Pix) {
+			t.Errorf("single-span geometry or pixels changed at scale %g", scale)
+		}
+		got.Close()
+		want.Close()
+	}
+	for _, text := range []string{"**bold**", "_italic_", "[link](https://example.com)", "plain **bold**"} {
+		if (markdownBlock{text: text}).element(onLink, false).kind != kRichText {
+			t.Errorf("lost inline formatting for %q", text)
+		}
+	}
+	if (markdownBlock{text: content}).element(nil, true).richWrap == nil {
+		t.Fatal("wrapped Markdown lost its reflow state")
+	}
+}
+
+func TestRebuildTreeRejectsInvalidNodes(t *testing.T) {
+	reject := func(t *testing.T, fn func()) {
+		t.Helper()
+		defer func() {
+			if got := recover(); got != "ui: tree nodes must be non-nil and have one parent" {
+				t.Fatalf("unexpected panic: %v", got)
+			}
+		}()
+		fn()
+	}
+	for _, count := range []int{1, 31, 32, 33, 129} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			nodes := make([]*TreeNode, count)
+			for i := range nodes {
+				nodes[i] = &TreeNode{Label: "same label"}
+			}
+			reject(t, func() { Tree(append(nodes, nil)...) })
+			reject(t, func() { Tree(append(nodes, nodes[0])...) })
+
+			// A collapsed cycle is not visible. Walk a single branch
+			// through the scan/table transition and subsequent table growth.
+			for i, node := range nodes {
+				node.Children = []*TreeNode{nodes[(i+1)%count]}
+			}
+			tree := Tree(nodes[0])
+			for _, node := range nodes[:count-1] {
+				tree.expanded[node] = true
+			}
+			tree.rebuildTree()
+			if len(tree.visibleTree) != count || tree.visibleTree[count-1] != (treeRow{nodes[count-1], count - 1}) {
+				t.Fatal("visible path changed")
+			}
+			tree.expanded[nodes[count-1]] = true
+			reject(t, tree.rebuildTree)
+		})
+	}
+}
+
+func TestVerticalStripsMatchPixelBlend(t *testing.T) {
+	for _, width := range []int{1, 2} {
+		for _, alpha := range []uint8{1, 128, 254, 255} {
+			a := image.NewRGBA(image.Rect(-3, 2, 6, 608))
+			for y := 10; y < 600; y++ {
+				pixel := RGBA(byte(y/8), byte(y/17), 39, byte(y/11))
+				a.SetRGBA(0, y, pixel)
+				a.SetRGBA(1, y, pixel)
+			}
+			b := image.NewRGBA(a.Rect)
+			copy(b.Pix, a.Pix)
+			clip := image.Rect(0, 4, width, 605)
+			ink := RGBA(171, 34, 193, alpha)
+			(&Painter{dst: a, clip: clip}).fillPixels(a.Rect, ink)
+			q := Painter{dst: b, clip: clip}
+			for y := clip.Min.Y; y < clip.Max.Y; y++ {
+				for x := clip.Min.X; x < clip.Max.X; x++ {
+					q.pixel(x, y, ink)
+				}
+			}
+			if !bytes.Equal(a.Pix, b.Pix) {
+				t.Fatalf("strip differs from scalar fill for width=%d alpha=%d", width, alpha)
+			}
+		}
+	}
+}
+
+func TestPathDirtyMaskMatchesClean(t *testing.T) {
+	// Cover both fixed and floating point rasterization, including a stroke
+	// whose non-zero mask origin requires a translated draw.
+	for _, w := range []int{157, 613} {
+		var path Path
+		path.MoveTo(7, 8)
+		path.QuadTo(float32(w/2), 91, float32(w+7), 8)
+		path.LineTo(float32(w+7), 103)
+		path.CubicTo(77, 50, 20, 60, 7, 103)
+		path.Close()
+		bounds := image.Rect(0, 0, w+16, 112)
+		ink := RGB(31, 73, 123)
+		for _, stroke := range []bool{false, true} {
+			newPainter := func() *Painter {
+				return &Painter{dst: image.NewRGBA(bounds), clip: bounds, scale: 1}
+			}
+			paint := func(initial byte) ([]byte, []byte) {
+				p := newPainter()
+				r := image.Rect(7, 8, w+7, 103)
+				var b strokeScratch
+				if stroke {
+					r = b.build(&path, 3, 1, Point{})
+				}
+				pix := bytes.Repeat([]byte{initial}, r.Dx()*r.Dy())
+				if stroke {
+					mask := image.Alpha{Pix: pix, Stride: r.Dx(), Rect: r}
+					b.rasterize(&mask)
+					p.blendMask(&mask, image.Point{}, ink)
+				} else {
+					var fs fillScratch
+					fs.mask.Pix = pix[:0]
+					p.fillPathBand(&fs, &path, ink, r)
+				}
+				return pix, p.dst.Pix
+			}
+			clean, want := paint(0)
+			dirty, got := paint(0xaa)
+			if !bytes.Equal(clean, dirty) || !bytes.Equal(want, got) {
+				t.Fatalf("previous mask data affected pixels: width=%d stroke=%t", w, stroke)
+			}
+			p := newPainter()
+			if stroke {
+				p.StrokePath(&path, 3, ink)
+			} else {
+				p.FillPath(&path, ink)
+			}
+			if !bytes.Equal(p.dst.Pix, want) {
+				t.Fatalf("pooled path differs from clean raster: width=%d stroke=%t", w, stroke)
+			}
+		}
+	}
+}
+
+func TestPathScratchTrim(t *testing.T) {
+	var b strokeScratch
+	b.resizeMask(image.Rect(0, 0, 256, 128))
+	b.raster.Reset(256, 128)
+	b.points = make([]strokePoint, 0, 4096)
+	b.outline = make([]Point, 0, 4097)
+	b.starts = make([]int, 0, 4096)
+	b.trim()
+	if cap(b.mask.Pix) != 32<<10 || b.raster.Bounds() != b.mask.Rect ||
+		b.points == nil || b.outline != nil || b.starts == nil {
+		t.Fatal("trim must keep reusable buffers up to the limit")
+	}
+	b.resizeMask(image.Rect(0, 0, 256, 129))
+	b.mask.Pix = b.mask.Pix[:1]
+	b.points = make([]strokePoint, 0, 4097)
+	b.outline = make([]Point, 0, 4096)
+	b.starts = make([]int, 0, 4097)
+	b.trim()
+	if b.mask.Pix != nil || !reflect.ValueOf(b.raster).IsZero() ||
+		b.points != nil || b.outline == nil || b.starts != nil {
+		t.Fatal("trim retained oversized buffers")
+	}
+}
+
+func TestBlendMaskMatchesPixel(t *testing.T) {
+	mask := image.NewAlpha(image.Rect(-7, 4, 262, 11))
+	for i := range mask.Pix {
+		mask.Pix[i] = byte(i)
+	}
+	at := image.Pt(11, -9)
+	for _, alpha := range []byte{0, 1, 77, 128, 254, 255} {
+		a := image.NewRGBA(image.Rect(2, -6, 268, 6))
+		b := image.NewRGBA(a.Rect)
+		for i := range a.Pix {
+			a.Pix[i] = byte(37*i + i/7)
+		}
+		copy(b.Pix, a.Pix)
+		clip := image.Rect(8, -4, 270, 1)
+		ink := RGBA(37, 219, 97, alpha)
+		(&Painter{dst: a, clip: clip}).blendMask(mask, at, ink)
+		q := Painter{dst: b, clip: clip}
+		r := mask.Rect.Add(at).Intersect(clip).Intersect(b.Rect)
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				c := ink
+				c.A = byte((int(mask.AlphaAt(x-at.X, y-at.Y).A)*int(alpha) + 127) / 255)
+				q.pixel(x, y, c)
+			}
+		}
+		if !bytes.Equal(a.Pix, b.Pix) {
+			t.Fatalf("mask differs from scalar blend for alpha=%d", alpha)
+		}
+	}
+}
 
 func lineReference(p *Painter, x1, y1, x2, y2, width float32, c Color) {
 	x1 = (x1 + p.originX) * p.scale
@@ -100,6 +366,68 @@ func TestLineSpanMatchesReference(t *testing.T) {
 	}
 }
 
+func TestLineRandomizedMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x178ef, 0x4ea8))
+	a := image.NewRGBA(image.Rect(-9, -7, 29, 23))
+	b := image.NewRGBA(a.Rect)
+	background := make([]byte, len(a.Pix))
+	for i := range background {
+		background[i] = byte(i*73 + i/13)
+	}
+	scales := []float32{.5, .75, 1, 1.125, 1.25, 1.5, 2, 3, 4}
+	widths := []float32{.1, .5, .99, 1, 1.5, 2, 3.25, 6, 12}
+	for i := range 50000 {
+		copy(a.Pix, background)
+		copy(b.Pix, background)
+		scale := scales[rng.IntN(len(scales))]
+		p := Painter{dst: a, clip: a.Rect.Inset(rng.IntN(5)), scale: scale, originX: rng.Float32()*3 - 1, originY: rng.Float32()*3 - 2}
+		q := p
+		q.dst = b
+		coord := func() float32 { return (rng.Float32()*55 - 18) / scale }
+		x1, y1, x2, y2 := coord(), coord(), coord(), coord()
+		width := widths[rng.IntN(len(widths))]
+		if i%2 == 0 {
+			width = rng.Float32() * 10
+		}
+		ink := RGBA(213, 47, 135, uint8(rng.Uint32()))
+		if i%3 == 0 {
+			ink.A = 255
+		}
+		switch i % 16 {
+		case 0:
+			x2 = x1
+		case 1:
+			y2 = y1
+		case 2:
+			x2, y2 = x1, y1
+		case 3:
+			y2 = math.Nextafter32(y1, y1+1)
+		case 4:
+			// Long lines magnify the rounding of the closest point.
+			x1 *= 300
+			y1 *= 300
+		case 5:
+			// Repeated coverage exactly on or next to an alpha boundary.
+			ink.A = 255
+			x1, x2 = -20, 80
+			y1 = (float32(rng.IntN(12))+width*scale/2-float32(rng.IntN(255))/255)/scale - p.originY
+			y2 = y1
+		case 6:
+			x2, y2 = x1+.001, y1-.002
+		}
+		p.Line(x1, y1, x2, y2, width, ink)
+		lineReference(&q, x1, y1, x2, y2, width, ink)
+		if !bytes.Equal(a.Pix, b.Pix) {
+			for j := range a.Pix {
+				if a.Pix[j] != b.Pix[j] {
+					t.Fatalf("line %d scale=%g (%g,%g)-(%g,%g) width=%g alpha=%d pixel=(%d,%d) channel=%d got=%d want=%d",
+						i, scale, x1, y1, x2, y2, width, ink.A, a.Rect.Min.X+j%a.Stride/4, a.Rect.Min.Y+j/a.Stride, j%4, a.Pix[j], b.Pix[j])
+				}
+			}
+		}
+	}
+}
+
 func TestLineClippedFromFarOutsideViewport(t *testing.T) {
 	// With a far endpoint, float32(x1 + dx) can differ from x2 by a pixel.
 	a := image.NewRGBA(image.Rect(0, 0, 30, 30))
@@ -112,6 +440,61 @@ func TestLineClippedFromFarOutsideViewport(t *testing.T) {
 	lineReference(&q, 1<<25, 10.5, 10.7, 10.5, 1, ink)
 	if !bytes.Equal(a.Pix, b.Pix) {
 		t.Fatal("clipping omitted the antialiased end of a long line")
+	}
+	// The rounded y1+dy can also fall outside the tight scan-line span.
+	p.Line(32327168, 2369203700, 14.516994, 10.397665, 8.469843, ink)
+	lineReference(&q, 32327168, 2369203700, 14.516994, 10.397665, 8.469843, ink)
+	if !bytes.Equal(a.Pix, b.Pix) {
+		t.Fatal("clipping omitted the rounded end of a steep line")
+	}
+}
+
+func TestLineNarrowSteepMatchesReference(t *testing.T) {
+	a := image.NewRGBA(image.Rect(-3, -5, 27, 16384))
+	b := image.NewRGBA(a.Rect)
+	for _, line := range [][5]float32{
+		{7.125, 1.25, 8.95, 16381.5, 3.25},
+		{9.25, 16380.5, 7.375, 1.5, 4},
+		{7.25, 16390, 7.875, -7, 5.5},
+		{8.875, -32000, 7.1, 32000, 3.75},
+		{9.125, .5, 6.75, 16381, 2},
+	} {
+		for _, alpha := range []byte{151, 255} {
+			for i := range a.Pix {
+				a.Pix[i] = byte(73 * i)
+			}
+			copy(b.Pix, a.Pix)
+			p := Painter{dst: a, clip: a.Rect.Inset(2), scale: 1}
+			q := p
+			q.dst = b
+			ink := RGBA(94, 23, 167, alpha)
+			p.Line(line[0], line[1], line[2], line[3], line[4], ink)
+			lineReference(&q, line[0], line[1], line[2], line[3], line[4], ink)
+			if !bytes.Equal(a.Pix, b.Pix) {
+				t.Fatalf("steep line differs: line=%v alpha=%d", line, alpha)
+			}
+		}
+	}
+}
+
+func TestLineLongFractionalEdges(t *testing.T) {
+	a := image.NewRGBA(image.Rect(9, -5, 4110, 38))
+	b := image.NewRGBA(a.Rect)
+	p := &Painter{dst: a, clip: a.Rect, scale: 1}
+	q := &Painter{dst: b, clip: b.Rect, scale: 1}
+	for _, line := range [][5]float32{
+		{1.13, 4, 4100.9, 4, 2},
+		{4098.17, 5.00001, 2.41, 5.00002, 6},
+		{-502.1, 2.75, 4051.4, 15.99, 3.25},
+		{15.99, 1.125, 5400.3, 32.9, 11.2},
+		{3333, 9.25, 25.67, -1.001, .75},
+	} {
+		ink := RGBA(44, 112, 233, 251)
+		p.Line(line[0], line[1], line[2], line[3], line[4], ink)
+		lineReference(q, line[0], line[1], line[2], line[3], line[4], ink)
+		if !bytes.Equal(a.Pix, b.Pix) {
+			t.Fatalf("fractional line differs from reference: %v", line)
+		}
 	}
 }
 
@@ -176,6 +559,36 @@ func TestImageFastPathsMatchReference(t *testing.T) {
 		}
 	}
 }
+
+func TestOpaqueImageUpscaleClippedRuns(t *testing.T) {
+	src := image.NewRGBA(image.Rect(-3, 5, 4, 8))
+	for i := 0; i < len(src.Pix); i += 4 {
+		src.Pix[i], src.Pix[i+3] = byte(i*3), 255
+	}
+	a := image.NewRGBA(image.Rect(0, 0, 80, 12))
+	b := image.NewRGBA(a.Rect)
+	p := Painter{dst: a, scale: 1}
+	q := Painter{dst: b, scale: 1}
+	for _, width := range []float32{8, 14, 15, 23, 64, 87} {
+		r := Rect{-2, 0, width, 11}
+		for x := 0; x < 16; x++ {
+			clear(a.Pix)
+			clear(b.Pix)
+			p.clip = image.Rect(x, 1, x+1+x%5, 10)
+			q.clip = p.clip
+			p.Image(src, r)
+			imageReference(&q, src, r)
+			if !bytes.Equal(a.Pix, b.Pix) {
+				t.Fatalf("width=%g clip=%v", width, p.clip)
+			}
+		}
+	}
+	p.clip = a.Rect
+	if n := testing.AllocsPerRun(20, func() { p.Image(src, Rect{0, 0, 80, 12}) }); n != 0 {
+		t.Fatalf("image upscale allocated %g times", n)
+	}
+}
+
 func TestChartSnapshotReuseAndShrink(t *testing.T) {
 	values := make([]float64, 4096)
 	values[3] = 4
@@ -271,7 +684,7 @@ func TestCalendarPartialUpdateMatchesFullPaint(t *testing.T) {
 			t.Fatal("partial calendar update differs")
 		}
 		for i, d := range calendar.dates {
-			if !calendar.days[i].hidden && d.Location() != next.Location() {
+			if !calendar.days[i].has(flagHidden) && d.Location() != next.Location() {
 				t.Fatal("calendar lost date timezone")
 			}
 		}
@@ -459,6 +872,32 @@ func TestRoundRectBulkMatchesReference(t *testing.T) {
 			roundRectReference(&q, r, radius, ink)
 			if !bytes.Equal(a.Pix, b.Pix) {
 				t.Fatalf("round rect differs scale=%v case=%d", scale, i)
+			}
+		}
+	}
+}
+
+func TestRoundRectClippedSpansMatchReference(t *testing.T) {
+	a := image.NewRGBA(image.Rect(-4, -5, 75, 120))
+	b := image.NewRGBA(a.Rect)
+	for _, clip := range []image.Rectangle{
+		a.Rect.Inset(-5), image.Rect(0, 8, 1, 106), image.Rect(14, -1, 65, 94), image.Rect(62, 9, 68, 103),
+	} {
+		for _, r := range []Rect{{0, 0, 64, 106}, {.25, -.5, 63.5, 106.75}} {
+			for _, alpha := range []byte{1, 137, 255} {
+				for i := range a.Pix {
+					a.Pix[i] = byte(31 * i)
+				}
+				copy(b.Pix, a.Pix)
+				p := Painter{dst: a, clip: clip, scale: 1}
+				q := p
+				q.dst = b
+				ink := RGBA(13, 94, 201, alpha)
+				p.RoundRect(r, 14, ink)
+				roundRectReference(&q, r, 14, ink)
+				if !bytes.Equal(a.Pix, b.Pix) {
+					t.Fatalf("round rect differs: rect=%v clip=%v alpha=%d", r, clip, alpha)
+				}
 			}
 		}
 	}
@@ -697,7 +1136,7 @@ func TestRichTextRetainsAccessibleText(t *testing.T) {
 // every Box and Text, so the whole package run must leave it untouched.
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if !reflect.DeepEqual(noWidget, widget{selected: -1}) {
+	if !reflect.DeepEqual(noWidget, widget{selected: -1, inputState: &inputState{}, richState: &richState{}, canvasState: &canvasState{}}) {
 		fmt.Fprintf(os.Stderr, "shared widget state was modified: %+v\n", noWidget)
 		code = 1
 	}
@@ -920,5 +1359,271 @@ func TestMultilineTextAreaSingleRowDamageMatchesFullRepaint(t *testing.T) {
 		}
 		checkScrollPixels(t, h)
 		h.Close()
+	}
+}
+
+func TestVirtualHeightStorage(t *testing.T) {
+	const count = 1000000
+	for _, tc := range []struct {
+		name               string
+		first, rows, limit int
+	}{
+		{"prefix", 0, 16, 10},
+		{"sparse", count - 16, 16, 18},
+		{"dense", 0, 100000, 80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var list *VirtualListView
+			allocs := testing.AllocsPerRun(5, func() {
+				list = VirtualList(VirtualListOptions{Count: count}, func(int) *Element { return Text("") })
+				for i := range tc.rows {
+					list.measure(tc.first+i, 40+float32(i%7)/4)
+				}
+			})
+			if allocs > float64(tc.limit) {
+				t.Fatalf("height index allocated %.0f times, want at most %d", allocs, tc.limit)
+			}
+			if got, want := len(list.heightPages), (tc.rows+vlistPageSize-1)/vlistPageSize; got != want {
+				t.Fatalf("%d allocated pages, want %d", got, want)
+			}
+			if tc.first == 0 {
+				if list.sumCap != len(list.sums) || list.sumPages != nil || list.pageIndex != nil || list.sumCap >= 2*len(list.heightPages) {
+					t.Fatalf("dense pages=%d capacity=%d sums=%d map entries=%d", len(list.heightPages), list.sumCap, len(list.sums), len(list.sumPages))
+				}
+			} else {
+				if list.sumCap != 8192 || list.sums != nil || len(list.sumPages) > 14 || len(list.pageIndex) != 1 {
+					t.Fatalf("sparse capacity=%d sums=%d map entries=%d", list.sumCap, len(list.sums), len(list.sumPages))
+				}
+				for p := range list.sumPages {
+					if p < 1 || p > list.sumCap {
+						t.Fatalf("out-of-bounds ancestor %d", p)
+					}
+				}
+			}
+			y := float64(tc.first) * 36
+			for i := range tc.rows {
+				if got := list.top(tc.first + i); got != y || list.index(float32(y+8)) != tc.first+i {
+					t.Fatalf("row %d top=%g want=%g", tc.first+i, got, y)
+				}
+				y += 40 + float64(i%7)/4
+			}
+			if list.top(count) != y+float64(count-tc.first-tc.rows)*36 || list.index(float32(list.top(count-1)+8)) != count-1 {
+				t.Fatal("measured prefix lost in estimated tail")
+			}
+			list.Refresh()
+			if list.sumCap != 0 || list.sums != nil || list.sumPages != nil || list.heightPages != nil || list.pageIndex != nil || list.sparePages != nil || list.heightCount != 0 {
+				t.Fatal("Refresh retained height storage")
+			}
+		})
+	}
+}
+
+func TestVirtualHeightGrowthAndTrim(t *testing.T) {
+	const count = 1000000
+	const estimate = 35.625
+	list := VirtualList(VirtualListOptions{Count: 1, EstimatedHeight: estimate}, func(int) *Element { return Text("") })
+	heights := map[int]float32{}
+	set := func(i int, h float32) {
+		list.measure(i, h)
+		if h == estimate {
+			delete(heights, i)
+		} else {
+			heights[i] = h
+		}
+	}
+	check := func(rows ...int) {
+		t.Helper()
+		for _, row := range rows {
+			want := float64(row) * estimate
+			for i, h := range heights {
+				if i < row {
+					want += float64(h) - estimate
+				}
+			}
+			if got := list.top(row); got != want || list.index(float32(want+8)) != row {
+				t.Fatalf("row %d top=%g want=%g index=%d", row, got, want, list.index(float32(want+8)))
+			}
+		}
+	}
+	set(0, math.Nextafter32(36, 37))
+	list.SetCount(count, false)
+	check(1, 128, 129, 512, 65536, count-1)
+	if list.sumCap != 1 {
+		t.Fatal("SetCount grew the measured prefix")
+	}
+	set(count-1, 42.125)
+	set(128, 33.5)
+	set(127, 37.75)
+	set(511, 19.5)
+	check(127, 128, 129, 256, 511, 512, 65536, count-1, count)
+	list.trimHeights(129)
+	delete(heights, count-1)
+	delete(heights, 511)
+	if list.sumCap != 2 || len(list.sums) != 2 || list.sumPages != nil {
+		t.Fatal("trim did not return to compact sums")
+	}
+	check(0, 127, 128, 129, 512, count-1, count)
+	// Fill in reverse order to exercise sparse-to-dense promotion, then
+	// remove a displaced page and trim through a partially measured one.
+	for block := 600; block >= 2; block-- {
+		set(block*vlistPageSize, 40.25)
+	}
+	if list.sumPages != nil || len(list.sums) != 1024 {
+		t.Fatal("sparse sums did not become dense")
+	}
+	set(3*vlistPageSize, estimate)
+	check(129, 384, 385, 512, 513, 65535, 65536, 76801, count)
+	list.SetCount(128, false)
+	for i := range heights {
+		if i >= 128 {
+			delete(heights, i)
+		}
+	}
+	if len(list.heightPages) != 1 || cap(list.heightPages) > 4 || list.sumCap != 1 || cap(list.sums) > 4 || list.sparePages != nil {
+		t.Fatal("oversized storage after trimming the dense index")
+	}
+	list.SetCount(count, false)
+	set(256, 41.125)
+	check(127, 128, 129, 256, 257, 512, count)
+	set(count-1, 17)
+	set(count-1, estimate)
+	if list.sumCap != 4 || list.sumPages != nil {
+		t.Fatal("resetting the last high row retained sparse ancestors")
+	}
+	check(256, 257, 512, count)
+}
+
+func TestViewCloseReleasesBuffers(t *testing.T) {
+	root := Text("owner")
+	h := NewTester(root, 80, 60)
+	v := h.Document.live
+	v.access = map[uint64]accessTarget{root.id: {element: root}}
+	v.accessNodes = []fego.AccessNode{{ID: root.id}}
+	v.dirty = []image.Rectangle{v.size}
+	v.dialogLines = map[*Element]string{root: "line"}
+	v.textSelect = &textSelection{}
+	v.canvas = &Painter{dst: v.img}
+	v.rowSurface = *v.img
+	closed, canceled := false, false
+	content := Text("popover")
+	v.openPopover(root, content, func() { closed = true })
+	v.popupState = popup{owner: root, menu: []MenuEntry{{}}}
+	v.popup = &v.popupState
+	v.tip = tooltip{target: root, text: "tip", cancel: func() { canceled = true }}
+	h.Close()
+	if !closed || !canceled || content.view != nil || root.view != nil || h.Document.live != nil {
+		t.Fatal("close skipped callbacks or detachment")
+	}
+	if v.access != nil || v.accessNodes != nil || v.dirty != nil || v.dialogLines != nil || v.textSelect != nil ||
+		v.canvas != nil || v.popup != nil || !reflect.ValueOf(v.popupState).IsZero() || !reflect.ValueOf(v.popover).IsZero() ||
+		!reflect.ValueOf(v.tip).IsZero() || !reflect.ValueOf(v.rowSurface).IsZero() {
+		t.Fatal("closed view retained buffers or overlay state")
+	}
+}
+
+func TestAccessibilityStorageShrinks(t *testing.T) {
+	list := List(256, func(int) string { return "item" }).Fill()
+	doc := View(list)
+	h := &accessibleHost{Tester: &Tester{Document: doc, Width: 80, Height: 8192, Scale: 1}}
+	doc.Mount(h)
+	defer h.Close()
+	doc.live.frame(false)
+	v := doc.live
+	old := v.access
+	if len(old) < 128 {
+		t.Fatalf("only %d initial nodes", len(old))
+	}
+	list.SetCount(2)
+	h.Step()
+	if len(v.accessNodes) != 3 || cap(v.accessNodes) > 64 || len(v.access) != 3 || reflect.ValueOf(v.access).Pointer() == reflect.ValueOf(old).Pointer() {
+		t.Fatalf("retained accessibility buffers nodes=%d/%d targets=%d", len(v.accessNodes), cap(v.accessNodes), len(v.access))
+	}
+	if target := v.access[list.id+2]; target.element != list || target.row != 1 || len(h.nodes) != 3 || h.nodes[2].ID != list.id+2 {
+		t.Fatal("compaction lost a published row or its action target")
+	}
+}
+
+func TestInputWrapStorageShrinks(t *testing.T) {
+	h := NewTester(Text(""), 160, 80)
+	defer h.Close()
+	v := h.Document.live
+	for _, short := range []string{"a 中文\nb", ""} {
+		e := WrappedTextArea("first")
+		w := e.inputWrap
+		v.inputVisualLines(e, 96, 14)
+		e.SetText(strings.Repeat("multi word paragraph\n", 500))
+		v.inputVisualLines(e, 96, 14)
+		if min(cap(w.scratchLines), cap(w.scratchParas), cap(w.lines), cap(w.paragraphs)) < 500 {
+			t.Fatal("large edit did not exercise all wrap buffers")
+		}
+		e.SetText(short)
+		lines := v.inputVisualLines(e, 96, 14)
+		if max(cap(w.scratchLines), cap(w.scratchParas), cap(w.lines), cap(w.paragraphs)) > 64 {
+			t.Fatalf("oversized buffers after replacing text with %q", short)
+		}
+		want, paras := v.wrapParagraphText(short, 0, 0, w.width, w.font, w.bold, nil, nil)
+		if !reflect.DeepEqual(lines, want) || !reflect.DeepEqual(w.paragraphs, paras) {
+			t.Fatal("compaction changed wrap offsets")
+		}
+	}
+}
+
+func TestChildrenSmallListAvoidsMapAllocation(t *testing.T) {
+	a, b, c := Text("a"), Text("b"), Text("c")
+	box := Column()
+	box.Children(a, b, c)
+	allocs := testing.AllocsPerRun(100, func() {
+		box.Children(a, b, c)
+	})
+	// Only the child slice copy allocates; no retained map should be created.
+	if allocs > 1 {
+		t.Fatalf("small Children() allocated %.0f times, want <= 1", allocs)
+	}
+	// Duplicate detection must still panic for <= 8 children.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("duplicate child did not panic")
+			}
+		}()
+		Column().Children(Text("x"), a, a)
+	}()
+}
+
+func TestFormatNumberSmallIntegers(t *testing.T) {
+	for i := range 100 {
+		want := strconv.FormatFloat(float64(i), 'g', -1, 64)
+		if got := formatNumber(float64(i)); got != want {
+			t.Fatalf("formatNumber(%d) = %q, want %q", i, got, want)
+		}
+	}
+	negZero := math.Copysign(0, -1)
+	if got := formatNumber(negZero); got != strconv.FormatFloat(negZero, 'g', -1, 64) {
+		t.Fatalf("formatNumber(-0) = %q", got)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = formatNumber(42) }); allocs != 0 {
+		t.Fatalf("formatNumber(42) allocated %.0f times", allocs)
+	}
+}
+
+func TestFiniteValueMatchesStdlib(t *testing.T) {
+	for _, v := range []float64{0, math.Copysign(0, -1), 1, -1, math.SmallestNonzeroFloat64, math.MaxFloat64, -math.MaxFloat64, math.Inf(1), math.Inf(-1), math.NaN()} {
+		want := !math.IsNaN(v) && !math.IsInf(v, 0)
+		if got := finiteValue(v); got != want {
+			t.Fatalf("finiteValue(%v) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+func TestChartClearReleasesGeometryBuffers(t *testing.T) {
+	chart := LineChart(Series{Name: "A", Values: []float64{1, 2, 3, 4}})
+	h := NewTester(chart.Element.Fill(), 320, 200)
+	defer h.Close()
+	if len(chart.traces) == 0 {
+		t.Fatal("expected traces to be built")
+	}
+	chart.SetSeries()
+	if chart.traces != nil || chart.barRects != nil || chart.areaPaths != nil {
+		t.Fatal("clearing chart series retained geometry slices")
 	}
 }

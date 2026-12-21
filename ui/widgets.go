@@ -53,7 +53,7 @@ func (t *TabView) SetSelected(index int) *TabView {
 	t.own().selected = index
 	for i, page := range t.pages {
 		page.Hidden(i != index)
-		t.buttons[i].primary = i == index
+		t.buttons[i].setFlag(flagPrimary, i == index)
 		t.buttons[i].touch(false)
 	}
 	return t
@@ -101,7 +101,7 @@ func (s *Segments) SetSelected(index int) *Segments {
 	}
 	s.own().selected = index
 	for i, button := range s.buttons {
-		button.primary = i == index
+		button.setFlag(flagPrimary, i == index)
 		button.touch(false)
 	}
 	return s
@@ -121,7 +121,7 @@ func (s *Segments) Width(w float32) *Element {
 
 func wireButtonNavigation(buttons []*Element) {
 	for i, button := range buttons {
-		button.own().onNavigate = func(key string) {
+		button.ownCanvas().onNavigate = func(key string) {
 			n := len(buttons)
 			var index int
 			switch key {
@@ -158,10 +158,10 @@ func Accordion(sections ...Section) *Element {
 		content := section.Content.Hidden(!section.Open)
 		header := Button(section.Title, nil).Height(48)
 		header.style.button, header.style.icon = accordionButton, chevronDown
-		header.primary = section.Open
+		header.setFlag(flagPrimary, section.Open)
 		header.OnClick(func() {
-			content.Hidden(!content.hidden)
-			header.primary = !content.hidden
+			content.Hidden(!content.has(flagHidden))
+			header.setFlag(flagPrimary, !content.has(flagHidden))
 			header.touch(false)
 		})
 		item := Column(header, content).Gap(0)
@@ -318,12 +318,24 @@ func (b markdownBlock) element(onLink func(string), wrap bool) *Element {
 	case ' ':
 		return Box().Height(4)
 	}
-	text := RichText(markdownSpans(b.text)...)
-	if wrap {
-		text.richWrap = &richWrap{}
-	}
-	if onLink != nil {
-		text.OnLink(onLink)
+	spans := markdownSpans(b.text)
+	var text *Element
+	if !wrap && len(spans) == 1 && spans[0] == (Span{Text: spans[0].Text}) {
+		text = Text(spans[0].Text)
+		// Preserve the single span's top alignment, logical advance and
+		// hit testing without retaining a span or an unused callback.
+		text.flags |= flagPlainMarkdown
+		if onLink != nil {
+			text.flags |= flagMarkdownTarget
+		}
+	} else {
+		text = RichText(spans...)
+		if wrap {
+			text.richWrap = &richWrap{}
+		}
+		if onLink != nil {
+			text.OnLink(onLink)
+		}
 	}
 	if b.kind == 'h' {
 		return text.FontSize(float32(30 - b.depth*2)).Bold()

@@ -25,6 +25,25 @@ const (
 	decorClose
 )
 
+type waylandDecorDamage uint8
+
+const (
+	decorClean waylandDecorDamage = iota
+	decorHeader
+	decorFull
+)
+
+func (w *waylandWindow) dirtyHeader() {
+	if w.serverDecor {
+		return
+	}
+	if !w.shownFrame {
+		w.decorDirty = decorFull
+	} else if w.decorDirty == decorClean {
+		w.decorDirty = decorHeader
+	}
+}
+
 func (w *waylandWindow) ClientDecorations() bool { return !w.serverDecor }
 
 func (w *waylandWindow) insets() (side, top, bottom int) {
@@ -88,7 +107,7 @@ func (w *waylandWindow) decorMotion(x, y float32) bool {
 	hit := w.decorHit(x, y)
 	if hit != w.decorHover {
 		if hit <= decorMinimize || w.decorHover <= decorMinimize {
-			w.decorDirty = true
+			w.dirtyHeader()
 		}
 		w.decorHover = hit
 	}
@@ -115,7 +134,7 @@ func (w *waylandWindow) decorButton(x, y float32, button int, down bool, serial,
 	if !down && w.decorPressed != 0 {
 		pressed := w.decorPressed
 		w.decorPressed = 0
-		w.decorDirty = true
+		w.dirtyHeader()
 		if pressed == hit && button == 1 {
 			switch hit {
 			case decorClose:
@@ -155,7 +174,7 @@ func (w *waylandWindow) decorButton(x, y float32, button int, down bool, serial,
 		}
 	default:
 		w.decorPressed = hit
-		w.decorDirty = true
+		w.dirtyHeader()
 	}
 	return true
 }
@@ -164,7 +183,7 @@ func (w *waylandWindow) SetDecorationColors(surface, text, muted, border, hover 
 	c := [5]color.RGBA{surface, text, muted, border, hover}
 	if w.decorColors != c {
 		w.decorColors = c
-		w.decorDirty = true
+		w.decorDirty = decorFull
 	}
 }
 
@@ -184,7 +203,11 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 	} else if !w.activated {
 		fg = color.RGBA{115, 115, 115, 255}
 	}
-	fill := func(r image.Rectangle, c color.RGBA) { draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src) }
+	fill := func(r image.Rectangle, c color.RGBA) {
+		if r.Overlaps(dst.Rect) {
+			draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src)
+		}
+	}
 	width, height := w.pixels.X, w.pixels.Y
 	for _, r := range w.decorBands() {
 		fill(r, surface)
@@ -198,6 +221,9 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 		fill(image.Rect(width-line, line, width, height-line), border)
 		fill(image.Rect(0, height-line, width, height), border)
 		paintWaylandTopCorners(dst, width, min(width/2, s(w.cornerRadius())), line, surface, border)
+	}
+	if dst.Rect.Min.Y >= header {
+		return
 	}
 	right := w.logical.X - l
 	mid := float64(s((t + l) / 2))
@@ -228,10 +254,6 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 			fill(image.Rect(x-d, y+d-1, x+d, y+d), fg)
 		}
 	}
-	if w.decorFont == nil {
-		w.decorFont = fonttext.New()
-	}
-	size := float32(13) * float32(w.scale) / 120
 	left := s(l + 10)
 	clip := image.Rectangle{Min: image.Pt(left, s(l)), Max: image.Pt(s(right-3*wlTitleButton), header)}.Intersect(dst.Rect)
 	if w.titleIcon != nil {
@@ -250,9 +272,13 @@ func (w *waylandWindow) paintDecorPixels(dst *image.RGBA) {
 		draw.Draw(dst, bounds, w.titleIconRaster, bounds.Min.Sub(icon.Min), draw.Over)
 		clip.Min.X = max(clip.Min.X, icon.Max.X+s(7))
 	}
-	if !clip.Empty() {
-		y := float32(s(l)) + (float32(header-s(l))-w.decorFont.LineHeight(size, false))/2
-		w.decorFont.Draw(dst, clip, w.title, float32(clip.Min.X), y, size, fg, false)
+	if w.title != "" && !clip.Empty() {
+		if w.b.decorFont == nil {
+			w.b.decorFont = fonttext.New()
+		}
+		size := float32(13) * float32(w.scale) / 120
+		y := float32(s(l)) + (float32(header-s(l))-w.b.decorFont.LineHeight(size, false))/2
+		w.b.decorFont.Draw(dst, clip, w.title, float32(clip.Min.X), y, size, fg, false)
 	}
 }
 
@@ -282,15 +308,24 @@ func (w *waylandWindow) decorBands() [4]image.Rectangle {
 		return [4]image.Rectangle{}
 	}
 	width, height := w.pixels.X, w.pixels.Y
+	header := w.offset.Y
+	top := image.Rect(0, 0, width, header)
+	if w.decorDirty == decorHeader {
+		return [4]image.Rectangle{top}
+	}
 	l, _, b := w.insets()
 	side, bottom := waylandPixels(l, w.scale), waylandPixels(b, w.scale)
-	header := w.offset.Y
-	return [4]image.Rectangle{image.Rect(0, 0, width, header), image.Rect(0, header, side, height), image.Rect(width-side, header, width, height), image.Rect(side, height-bottom, width-side, height)}
+	return [4]image.Rectangle{top, image.Rect(0, header, side, height), image.Rect(width-side, header, width, height), image.Rect(side, height-bottom, width-side, height)}
 }
 
 func (w *waylandWindow) paintDecor(dst *image.RGBA) {
+	bands := w.decorBands()
+	if w.decorDirty == decorHeader {
+		// Clip the vertical outline as well as the titlebar background.
+		dst = dst.SubImage(bands[0]).(*image.RGBA)
+	}
 	w.paintDecorPixels(dst)
-	for _, r := range w.decorBands() {
+	for _, r := range bands {
 		if !w.b.shmRGBA {
 			for y := r.Min.Y; y < r.Max.Y; y++ {
 				row := dst.Pix[dst.PixOffset(r.Min.X, y):dst.PixOffset(r.Max.X, y)]

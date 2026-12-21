@@ -1,7 +1,7 @@
 package ui
 
 func (v *view) measure(e *Element) (w, h float32) {
-	if e.hidden {
+	if e.has(flagHidden) {
 		return
 	}
 	if v.inLayout && v.layoutGen != 0 && e.measureGen == v.layoutGen {
@@ -14,7 +14,7 @@ func (v *view) measure(e *Element) (w, h float32) {
 		visible := 0
 		var rowH float32
 		for _, c := range e.children {
-			if c.hidden {
+			if c.has(flagHidden) {
 				continue
 			}
 			cw, ch := v.measure(c)
@@ -38,7 +38,7 @@ func (v *view) measure(e *Element) (w, h float32) {
 			case horizontal:
 				w += float32(visible-1) * s.gap
 			case grid:
-				cols := min(s.columns, visible)
+				cols := min(int(s.columns), visible)
 				rows := (visible + cols - 1) / cols
 				w = w*float32(cols) + s.gap*float32(cols-1)
 				h = rowH*float32(rows) + s.gap*float32(rows-1)
@@ -48,11 +48,11 @@ func (v *view) measure(e *Element) (w, h float32) {
 		}
 	case kText:
 		label := v.labelText(e)
-		w, h = v.text.Measure(label, font, s.bold)
-		if label != "" && v.scale > 0 && v.scale != 1 {
+		w, h = v.text.Measure(label, font, s.has(styleBold))
+		if label != "" && v.scale > 0 && v.scale != 1 && !e.has(flagPlainMarkdown) {
 			// Match the glyph advances used to paint at the window's scale.
 			// Leave one device pixel for rasterization at fractional positions.
-			advance, _ := v.text.Measure(label, font*v.scale, s.bold)
+			advance, _ := v.text.Measure(label, font*v.scale, s.has(styleBold))
 			w = (advance + 1) / v.scale
 		}
 	case kRichText:
@@ -61,7 +61,7 @@ func (v *view) measure(e *Element) (w, h float32) {
 			break
 		}
 		for _, sp := range e.spans {
-			sw, sh := v.text.Measure(sp.Text, font, sp.Bold || s.bold)
+			sw, sh := v.text.Measure(sp.Text, font, sp.Bold || s.has(styleBold))
 			w += sw
 			h = max(h, sh)
 		}
@@ -76,18 +76,18 @@ func (v *view) measure(e *Element) (w, h float32) {
 			}
 			break
 		}
-		w, h = v.text.Measure(e.text, font, s.bold)
+		w, h = v.text.Measure(e.text, font, s.has(styleBold))
 		w += e.style.button.inset() * 2
 		if e.style.icon != noIcon && e.text != "" {
 			w += 20
 		}
 		h = max(h+12, 36)
 	case kCheck, kRadio:
-		w, h = v.text.Measure(e.text, font, s.bold)
+		w, h = v.text.Measure(e.text, font, s.has(styleBold))
 		w += 24
 		h = max(28, h)
 	case kSwitch:
-		w, h = v.text.Measure(e.text, font, s.bold)
+		w, h = v.text.Measure(e.text, font, s.has(styleBold))
 		w += switchTrackWidth + 10
 		h = max(30, h)
 	case kInput, kEditor:
@@ -127,7 +127,7 @@ func (v *view) measure(e *Element) (w, h float32) {
 	}
 	w += s.padding[1] + s.padding[3]
 	h += s.padding[0] + s.padding[2]
-	if e.scrollable {
+	if e.has(flagScrollable) {
 		h = 240
 	}
 	if s.w > 0 {
@@ -161,7 +161,7 @@ func (e *Element) innerRect() Rect {
 func (v *view) layout(e *Element, r, clip Rect) {
 	e.rect = r
 	e.clip = r.intersect(clip)
-	if e.hidden {
+	if e.has(flagHidden) {
 		e.rect = Rect{}
 		return
 	}
@@ -186,23 +186,23 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		v.layoutPagination(e, inner, clip)
 		return
 	}
-	if s.clip {
+	if s.has(styleClip) {
 		clip = clip.intersect(r)
 	}
 	count := 0
 	for _, c := range e.children {
-		if !c.hidden {
+		if !c.has(flagHidden) {
 			count++
 		}
 	}
 	if count == 0 {
-		if e.scrollable {
+		if e.has(flagScrollable) {
 			e.contentH = 0
 			e.scroll = 0
 		}
 		return
 	}
-	if e.scrollable {
+	if e.has(flagScrollable) {
 		child := e.children[0]
 		_, height := v.measure(child)
 		e.contentH = max(inner.H, height)
@@ -213,17 +213,17 @@ func (v *view) layout(e *Element, r, clip Rect) {
 	}
 	if s.dir == stacked {
 		for _, c := range e.children {
-			if c.hidden {
+			if c.has(flagHidden) {
 				c.rect = Rect{}
 				continue
 			}
 			w, h := inner.W, inner.H
-			if !c.style.fillW || !c.style.fillH {
+			if !c.style.has(styleFillW) || !c.style.has(styleFillH) {
 				cw, ch := v.measure(c)
-				if !c.style.fillW {
+				if !c.style.has(styleFillW) {
 					w = min(cw, w)
 				}
-				if !c.style.fillH {
+				if !c.style.has(styleFillH) {
 					h = min(ch, h)
 				}
 			}
@@ -244,15 +244,15 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		return
 	}
 	if s.dir == grid {
-		cols := min(s.columns, count)
+		cols := min(int(s.columns), count)
 		rows := (count + cols - 1) / cols
 		cw := max(0, (inner.W-float32(cols-1)*s.gap)/float32(cols))
 		var ch float32
-		if s.fillH {
+		if s.has(styleFillH) {
 			ch = max(0, (inner.H-float32(rows-1)*s.gap)/float32(rows))
 		} else {
 			for _, c := range e.children {
-				if !c.hidden {
+				if !c.has(flagHidden) {
 					_, height := v.measure(c)
 					ch = max(ch, height)
 				}
@@ -260,7 +260,7 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		}
 		i := 0
 		for _, c := range e.children {
-			if !c.hidden {
+			if !c.has(flagHidden) {
 				c.layoutY = float32(i/cols) * (ch + s.gap)
 				v.layout(c, Rect{inner.X + float32(i%cols)*(cw+s.gap), inner.Y + c.layoutY, cw, ch}, clip)
 				i++
@@ -275,7 +275,7 @@ func (v *view) layout(e *Element, r, clip Rect) {
 	}
 	used, grow := float32(count-1)*s.gap, float32(0)
 	for _, c := range e.children {
-		if c.hidden {
+		if c.has(flagHidden) {
 			continue
 		}
 		if weight := c.growth(horizontal); weight > 0 {
@@ -304,12 +304,12 @@ func (v *view) layout(e *Element, r, clip Rect) {
 		}
 	}
 	for _, c := range e.children {
-		if c.hidden {
+		if c.has(flagHidden) {
 			c.rect = Rect{}
 			continue
 		}
 		weight := c.growth(horizontal)
-		fillCross := s.align == Stretch || (!horizontal && c.style.fillW) || (horizontal && c.style.fillH)
+		fillCross := s.align == Stretch || (!horizontal && c.style.has(styleFillW)) || (horizontal && c.style.has(styleFillH))
 		var cm, cc float32
 		if weight == 0 || !fillCross {
 			cw, ch := v.measure(c)
@@ -344,7 +344,7 @@ func (v *view) layout(e *Element, r, clip Rect) {
 
 // Clean scrolling changes positions and clips, not measured sizes or alignment.
 func (v *view) moveLayout(e *Element, y float32, clip Rect) {
-	if e.hidden {
+	if e.has(flagHidden) {
 		e.rect = Rect{}
 		return
 	}
@@ -363,10 +363,10 @@ func (v *view) moveLayout(e *Element, y float32, clip Rect) {
 	}
 	s := &e.style
 	inner := e.innerRect()
-	if s.clip {
+	if s.has(styleClip) {
 		clip = clip.intersect(e.rect)
 	}
-	if e.scrollable {
+	if e.has(flagScrollable) {
 		if len(e.children) != 0 {
 			child := e.children[0]
 			v.moveLayout(child, inner.Y+child.layoutY, clip.intersect(inner))
@@ -385,7 +385,7 @@ func (e *Element) growth(horizontal bool) float32 {
 	if e.style.grow > 0 {
 		return e.style.grow
 	}
-	if (horizontal && e.style.fillW) || (!horizontal && e.style.fillH) {
+	if (horizontal && e.style.has(styleFillW)) || (!horizontal && e.style.has(styleFillH)) {
 		return 1
 	}
 	return 0
@@ -430,7 +430,7 @@ func (e *Element) maxScroll() float32 {
 	if e.kind == kVirtualList {
 		return max(0, float32(e.virtual.top(e.virtual.options.Count))-e.rect.H+e.style.padding[0]+e.style.padding[2])
 	}
-	if e.scrollable {
+	if e.has(flagScrollable) {
 		return max(0, e.contentH-e.rect.H+e.style.padding[0]+e.style.padding[2])
 	}
 	if e.kind == kInput || e.kind == kEditor {

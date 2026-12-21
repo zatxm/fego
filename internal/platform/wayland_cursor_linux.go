@@ -46,7 +46,7 @@ var loadWaylandCursor = sync.OnceValue(func() bool {
 
 type waylandCursor struct {
 	surface uintptr
-	themes  [8]uintptr
+	theme   uintptr
 	last    string
 	scale   uint32
 }
@@ -68,6 +68,11 @@ func (i *waylandInput) setCursor(w *waylandWindow, name string) {
 	if c.last == name && c.scale == scale {
 		return
 	}
+	// The seat has a single pointer surface. Only its current scale needs
+	// an Xcursor theme and the associated shared-memory pool.
+	if c.scale != scale {
+		c.releaseTheme()
+	}
 	c.last, c.scale = name, scale
 	shape, theme := waylandCursorShape(name)
 	if i.shape != 0 {
@@ -77,20 +82,19 @@ func (i *waylandInput) setCursor(w *waylandWindow, name string) {
 	if !loadWaylandCursor() {
 		return
 	}
-	if c.themes[scale-1] == 0 {
+	if c.theme == 0 {
 		size, err := strconv.Atoi(os.Getenv("XCURSOR_SIZE"))
 		if err != nil || size < 1 || size > 128 {
 			size = 24
 		}
-		c.themes[scale-1] = wlCursor.load(os.Getenv("XCURSOR_THEME"), int32(size)*int32(scale), i.b.shm)
+		c.theme = wlCursor.load(os.Getenv("XCURSOR_THEME"), int32(size)*int32(scale), i.b.shm)
 	}
-	h := c.themes[scale-1]
-	if h == 0 {
+	if c.theme == 0 {
 		return
 	}
-	icon := wlCursor.get(h, theme)
+	icon := wlCursor.get(c.theme, theme)
 	if icon == nil {
-		icon = wlCursor.get(h, "left_ptr")
+		icon = wlCursor.get(c.theme, "left_ptr")
 	}
 	if icon == nil || icon.count == 0 || icon.first == nil || *icon.first == nil {
 		return
@@ -118,13 +122,16 @@ func (i *waylandInput) setCursor(w *waylandWindow, name string) {
 	wlRequest(c.surface, wlSurfaceCommit)
 }
 
+func (c *waylandCursor) releaseTheme() {
+	if c.theme != 0 {
+		wlCursor.destroy(c.theme)
+		c.theme = 0
+	}
+}
+
 func (c *waylandCursor) close() {
 	wlDrop(c.surface, wlSurfaceDestroy)
-	for _, h := range c.themes {
-		if h != 0 {
-			wlCursor.destroy(h)
-		}
-	}
+	c.releaseTheme()
 	*c = waylandCursor{}
 }
 

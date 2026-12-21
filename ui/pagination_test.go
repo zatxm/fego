@@ -44,7 +44,7 @@ func TestPaginationNavigation(t *testing.T) {
 		var active *Element
 		dots := 0
 		for _, child := range pager.children {
-			if child.hidden {
+			if child.has(flagHidden) {
 				continue
 			}
 			if child.pagination == pageNumber {
@@ -142,8 +142,8 @@ func TestPaginationCompactAndBounds(t *testing.T) {
 		{math.MaxInt, math.MaxInt, math.MaxInt, false, true},
 	} {
 		p := Pagination(test.page, test.pages, nil)
-		if p.children[0].disabled != test.prev || p.children[1].disabled != test.prev ||
-			p.children[len(p.children)-2].disabled != test.next || p.children[len(p.children)-3].disabled != test.next {
+		if p.children[0].has(flagDisabled) != test.prev || p.children[1].has(flagDisabled) != test.prev ||
+			p.children[len(p.children)-2].has(flagDisabled) != test.next || p.children[len(p.children)-3].has(flagDisabled) != test.next {
 			t.Fatalf("boundary buttons for %d/%d", test.page, test.pages)
 		}
 		if !slices.ContainsFunc(p.children, func(e *Element) bool {
@@ -167,7 +167,7 @@ func TestPaginationJumpAndEndpoints(t *testing.T) {
 	positions := totals.rect
 	clickElement(host.Tester, readout)
 	entry := status.children[1]
-	if !readout.hidden || entry.kind != kInput || !host.Editing || entry.text != "5" || totals.rect != positions {
+	if !readout.has(flagHidden) || entry.kind != kInput || !host.Editing || entry.text != "5" || totals.rect != positions {
 		t.Fatal("inline editor did not preserve the readout layout or activate text input")
 	}
 	role := func(id uint64) string {
@@ -214,12 +214,12 @@ func TestPaginationJumpAndEndpoints(t *testing.T) {
 	first, previous := pager.children[0], pager.children[1]
 	next, last := pager.children[len(pager.children)-3], pager.children[len(pager.children)-2]
 	host.Send(fego.Event{Kind: fego.AccessAction, AccessID: last.id, Action: "press"})
-	if !next.disabled || !last.disabled || first.disabled || previous.disabled || readout.text != "240" {
+	if !next.has(flagDisabled) || !last.has(flagDisabled) || first.has(flagDisabled) || previous.has(flagDisabled) || readout.text != "240" {
 		t.Fatal("last-page navigation and disabled states")
 	}
 	clickElement(host.Tester, readout)
 	clickElement(host.Tester, first)
-	if !first.disabled || !previous.disabled || next.disabled || last.disabled || host.Editing || readout.text != "1" {
+	if !first.has(flagDisabled) || !previous.has(flagDisabled) || next.has(flagDisabled) || last.has(flagDisabled) || host.Editing || readout.text != "1" {
 		t.Fatal("first-page navigation should cancel an unsubmitted edit")
 	}
 	if !slices.Equal(changes, []int{120, 240, 1}) {

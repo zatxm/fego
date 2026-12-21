@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -29,10 +31,10 @@ func (v *view) updateAccessibility() {
 	nodes := previous[:0]
 	var walk func(*Element, uint64, bool)
 	walk = func(e *Element, parent uint64, disabled bool) {
-		if e.hidden || e.clip.W <= 0 || e.clip.H <= 0 {
+		if e.has(flagHidden) || e.clip.W <= 0 || e.clip.H <= 0 {
 			return
 		}
-		disabled = disabled || e.disabled
+		disabled = disabled || e.has(flagDisabled)
 		role := "group"
 		switch e.kind {
 		case kText, kRichText:
@@ -156,7 +158,14 @@ func (v *view) updateAccessibility() {
 	if action := v.toastButton(); action != nil && v.dialog == nil {
 		walk(action, 0, false)
 	}
-	if len(nodes) < len(previous) {
+	if cap(nodes) > max(64, 4*len(nodes)) {
+		// Each node has one action target. Compact them together, even
+		// when the tree shrinks gradually over a number of frames.
+		nodes = slices.Clone(nodes)
+		targets := make(map[uint64]accessTarget, len(v.access))
+		maps.Copy(targets, v.access)
+		v.access = targets
+	} else if len(nodes) < len(previous) {
 		clear(previous[len(nodes):])
 	}
 	host.SetAccessibility(nodes)

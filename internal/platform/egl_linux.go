@@ -276,6 +276,70 @@ func (w *xWindow) SetFragmentShader(source string) error {
 	return w.graphics.shader(source)
 }
 
+const (
+	eglDepthSize      = 0x3025
+	eglStencilSize    = 0x3026
+	eglSamples        = 0x3031
+	eglSampleBuffers  = 0x3032
+	eglNativeVisualID = 0x302e
+)
+
+func chooseEGLWindowConfig(display uintptr, visual *uintptr) (uintptr, error) {
+	var alpha int32
+	if visual == nil {
+		alpha = 8 // Wayland's rounded corners need transparency.
+	}
+	attributes := [...]int32{
+		0x3033, 4, 0x3040, 8, // Window surface, OpenGL
+		0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, alpha,
+		eglDepthSize, 0, eglStencilSize, 0, eglSampleBuffers, 0, eglSamples, 0, 0x3038,
+	}
+	var configs [64]uintptr
+	var count, value int32
+	if egl.chooseConfig(display, &attributes[0], &configs[0], int32(len(configs)), &count) == 0 {
+		return 0, fmt.Errorf("choose EGL config: %#x", egl.getError())
+	}
+	return selectEGLConfig(configs[:min(max(0, int(count)), len(configs))], visual, func(config uintptr, name int32) (int32, bool) {
+		ok := egl.configAttrib(display, config, name, &value)
+		return value, ok != 0
+	}), nil
+}
+
+// EGL size requests are minima. Prefer a color-only buffer, keeping the
+// driver's first matching choice if the extra buffer sizes are unavailable.
+func selectEGLConfig(configs []uintptr, visual *uintptr, attr func(uintptr, int32) (int32, bool)) uintptr {
+	var first, best uintptr
+	var bestScore int64
+	for _, config := range configs {
+		if visual != nil {
+			id, ok := attr(config, eglNativeVisualID)
+			if !ok || uintptr(uint32(id)) != *visual {
+				continue
+			}
+		}
+		if first == 0 {
+			first = config
+		}
+		depth, depthOK := attr(config, eglDepthSize)
+		stencil, stencilOK := attr(config, eglStencilSize)
+		samples, samplesOK := attr(config, eglSamples)
+		if !depthOK || !stencilOK || !samplesOK {
+			continue
+		}
+		score := int64(depth) + int64(stencil) + int64(samples)*100
+		if score == 0 {
+			return config
+		}
+		if best == 0 || score < bestScore {
+			best, bestScore = config, score
+		}
+	}
+	if best == 0 {
+		return first
+	}
+	return best
+}
+
 func (w *xWindow) newGPUContext() (glContext, error) {
 	b := w.b
 	if b.eglDisplay == 0 {
@@ -285,20 +349,10 @@ func (w *xWindow) newGPUContext() (glContext, error) {
 	if egl.bindAPI(0x30a2) == 0 {
 		return nil, errors.New("EGL OpenGL API unavailable")
 	}
-	attributes := [...]int32{0x3033, 4, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038}
-	var configs [64]uintptr
-	var count int32
-	if egl.chooseConfig(display, &attributes[0], &configs[0], int32(len(configs)), &count) == 0 {
-		return nil, fmt.Errorf("choose EGL config: %#x", egl.getError())
-	}
 	visual := gpuX11Visual(b.visual)
-	var selected uintptr
-	for _, config := range configs[:min(max(0, count), int32(len(configs)))] {
-		var id int32
-		if egl.configAttrib(display, config, 0x302e, &id) != 0 && uintptr(id) == visual {
-			selected = config
-			break
-		}
+	selected, err := chooseEGLWindowConfig(display, &visual)
+	if err != nil {
+		return nil, err
 	}
 	if selected == 0 {
 		return nil, errors.New("no EGL config matches the X11 visual")

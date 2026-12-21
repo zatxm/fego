@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ebitengine/purego"
+	fonttext "github.com/zatxm/fego/v26/internal/text"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,6 +26,7 @@ type waylandBackend struct {
 	surfaces                                                      map[uintptr]*waylandWindow
 	windows                                                       map[*waylandWindow]struct{}
 	shmRGBA                                                       bool
+	decorFont                                                     *fonttext.System
 	dispatch                                                      func()
 	pollFDs                                                       [2]unix.PollFd
 	poller                                                        *waylandPoller
@@ -230,20 +232,18 @@ func (b *waylandBackend) timeout() int {
 			t = ms
 		}
 	}
-	earliest(b.ime.timeout())
-	if at := b.eglIdleAt; !at.IsZero() {
-		earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+	deadline := func(at time.Time) {
+		if !at.IsZero() {
+			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
+		}
 	}
+	earliest(b.ime.timeout())
+	deadline(b.eglIdleAt)
 	for w := range b.windows {
-		if at := w.idleDeadline(); !at.IsZero() {
-			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
-		}
-		if at := w.spareDeadline(); !at.IsZero() {
-			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
-		}
-		if at := w.graphics.scratchDeadline(); !at.IsZero() {
-			earliest(int(max(0, (time.Until(at)+time.Millisecond-1)/time.Millisecond)))
-		}
+		deadline(w.idleDeadline())
+		deadline(w.spareDeadline())
+		deadline(w.graphics.scratchDeadline())
+		deadline(w.gpuDecorIdleAt)
 	}
 	return t
 }
@@ -365,10 +365,18 @@ func (p *waylandPoller) wait(fds []unix.PollFd, timeout int) (int, error) {
 	return p.n, nil
 }
 
+func (b *waylandBackend) closeDecorFont() {
+	if b.decorFont != nil {
+		b.decorFont.Close()
+		b.decorFont = nil
+	}
+}
+
 func (b *waylandBackend) release() {
 	for w := range b.windows {
 		w.Close()
 	}
+	b.closeDecorFont()
 	b.releaseEGL()
 	b.ime.close()
 	b.clipboard.close()

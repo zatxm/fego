@@ -210,9 +210,10 @@ func (c *Chart) navigateSample(key string) {
 func newChart(bars bool, series []Series) *Chart {
 	c := &Chart{bars: bars, selectedIndex: -1, hoveredIndex: -1}
 	c.Element = chartCanvas(560, 240, c.paintChart).MinWidth(180).MinHeight(120).Label("Chart")
-	c.Element.own().onPoint = func(x, y float32) { c.selectSample(c.sampleAt(x, y)) }
-	c.Element.own().onNavigate = c.navigateSample
-	c.Element.own().onHover = func(x, y float32) {
+	state := c.Element.ownCanvas()
+	state.onPoint = func(x, y float32) { c.selectSample(c.sampleAt(x, y)) }
+	state.onNavigate = c.navigateSample
+	state.onHover = func(x, y float32) {
 		if i := c.sampleAt(x, y); i != c.hoveredIndex {
 			oldActive := c.activeSample()
 			c.hoveredIndex = i
@@ -222,7 +223,7 @@ func newChart(bars bool, series []Series) *Chart {
 	return c.SetSeries(series...)
 }
 
-func finiteValue(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+func finiteValue(v float64) bool { return v-v == 0 }
 
 func (c *Chart) SetSeries(series ...Series) *Chart {
 	previous := c.series
@@ -264,7 +265,9 @@ func (c *Chart) SetSeries(series ...Series) *Chart {
 			}
 		}
 	}
-	if len(previous) > len(series) {
+	if len(series) == 0 {
+		c.traces, c.areaPaths, c.barRects = nil, nil, nil
+	} else if len(previous) > len(series) {
 		clear(previous[len(series):])
 		clear(c.traces[min(len(series), len(c.traces)):])
 		clear(c.areaPaths[min(len(series), len(c.areaPaths)):])

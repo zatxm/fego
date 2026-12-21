@@ -18,7 +18,7 @@ func TestDialogTextFitsBodyAndKeepsActionsVisible(t *testing.T) {
 	text.SetText(message)
 	tester.Step()
 	body := panel.children[1]
-	if text.Text() != message || !body.scrollable || body.maxScroll() <= 0 || ok.rect.Y+ok.rect.H > panel.rect.Y+panel.rect.H {
+	if text.Text() != message || !body.has(flagScrollable) || body.maxScroll() <= 0 || ok.rect.Y+ok.rect.H > panel.rect.Y+panel.rect.H {
 		t.Fatal("message, scrolling or actions", body.rect, ok.rect, panel.rect)
 	}
 	for _, line := range strings.Split(doc.live.labelText(text), "\n") {
@@ -28,7 +28,7 @@ func TestDialogTextFitsBodyAndKeepsActionsVisible(t *testing.T) {
 	}
 	text.SetText("short again")
 	tester.Step()
-	if body.scrollable || doc.live.labelText(text) != text.Text() || panel.rect.H >= 368 {
+	if body.has(flagScrollable) || doc.live.labelText(text) != text.Text() || panel.rect.H >= 368 {
 		t.Fatal("shorter message did not reflow")
 	}
 }

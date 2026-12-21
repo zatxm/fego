@@ -26,16 +26,16 @@ func TestTabsSegmentsAndAccordion(t *testing.T) {
 	})
 	view := NewTester(tabs.Element, 480, 200)
 	defer view.Close()
-	if first.hidden || !second.hidden || tabs.Selected() != 0 {
+	if first.has(flagHidden) || !second.has(flagHidden) || tabs.Selected() != 0 {
 		t.Fatal("initial tab visibility")
 	}
 	clickElement(view, tabs.buttons[1])
-	if !first.hidden || second.hidden || tabs.Selected() != 1 || changes != 1 {
+	if !first.has(flagHidden) || second.has(flagHidden) || tabs.Selected() != 1 || changes != 1 {
 		t.Fatal("tab click did not switch pages")
 	}
 	tabs.SetSelected(0)
 	view.Step()
-	if first.Text() != "kept" || first.hidden || !second.hidden || changes != 1 {
+	if first.Text() != "kept" || first.has(flagHidden) || !second.has(flagHidden) || changes != 1 {
 		t.Fatal("programmatic tab switch lost state or emitted a click")
 	}
 
@@ -45,12 +45,12 @@ func TestTabsSegmentsAndAccordion(t *testing.T) {
 	segView := NewTester(segments.Element, 400, 60)
 	defer segView.Close()
 	clickElement(segView, segments.buttons[2])
-	if selection != 2 || segments.Selected() != 2 || segments.buttons[0].primary || !segments.buttons[2].primary {
+	if selection != 2 || segments.Selected() != 2 || segments.buttons[0].has(flagPrimary) || !segments.buttons[2].has(flagPrimary) {
 		t.Fatal("segments are not mutually exclusive")
 	}
 	segments.SetSelected(-1)
 	for _, button := range segments.buttons {
-		if button.primary {
+		if button.has(flagPrimary) {
 			t.Fatal("segment remained selected")
 		}
 	}
@@ -60,15 +60,15 @@ func TestTabsSegmentsAndAccordion(t *testing.T) {
 	accView := NewTester(accordion, 400, 160)
 	defer accView.Close()
 	header := accordion.children[0].children[0]
-	if !content.hidden {
+	if !content.has(flagHidden) {
 		t.Fatal("closed section visible")
 	}
 	clickElement(accView, header)
-	if content.hidden {
+	if content.has(flagHidden) {
 		t.Fatal("section did not expand")
 	}
 	clickElement(accView, header)
-	if !content.hidden || content.Text() != "retained" {
+	if !content.has(flagHidden) || content.Text() != "retained" {
 		t.Fatal("collapse lost content")
 	}
 }

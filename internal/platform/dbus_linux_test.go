@@ -10,6 +10,28 @@ import (
 	"testing"
 )
 
+func BenchmarkDBusEncodeATSPIEvent(b *testing.B) {
+	m := dbusMessage{kind: dbusSignal, path: "/org/a11y/atspi/accessible/n1", iface: atspiPrefix + "Event.Object", member: "StateChanged",
+		body: []any{"focused", int32(1), int32(0), dbusMakeVariant(int32(0)), map[string]dbusVariant{}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.encode(42)
+	}
+}
+
+func TestDBusEmptyEventProperties(t *testing.T) {
+	m := dbusMessage{kind: dbusSignal, body: []any{int32(1), map[string]dbusVariant(nil), uint64(42)}}
+	data := m.encode(1)
+	m.body[1] = map[string]dbusVariant{}
+	if !bytes.Equal(data, m.encode(1)) {
+		t.Fatal("nil and empty event dictionaries have different encodings")
+	}
+	got, err := dbusReadMessage(bytes.NewReader(data))
+	if err != nil || got.sig != "ia{sv}t" || !reflect.DeepEqual(got.body, []any{int32(1), map[any]any{}, uint64(42)}) {
+		t.Fatalf("event with empty dictionary: %+v, %v", got, err)
+	}
+}
+
 func TestDBusMessageRoundTrip(t *testing.T) {
 	m := &dbusMessage{kind: dbusSignal, path: "/org/a11y/atspi/accessible/n1", iface: atspiPrefix + "Event.Object", member: "StateChanged", body: []any{
 		"focused", int32(-7), uint32(9), true, int16(-3), uint16(4), byte(5), int64(-1 << 40), uint64(1 << 63), 2.5,

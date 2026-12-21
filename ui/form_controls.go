@@ -33,8 +33,8 @@ func SidebarItem(label string, click func()) *Element {
 
 // SetActive sets the current state of a sidebar item.
 func (e *Element) SetActive(active bool) *Element {
-	if e.style.button == sidebarButton && e.primary != active {
-		e.primary = active
+	if e.style.button == sidebarButton && e.has(flagPrimary) != active {
+		e.setFlag(flagPrimary, active)
 		e.touch(false)
 	}
 	return e
@@ -44,7 +44,7 @@ func (e *Element) SetActive(active bool) *Element {
 func Sheet(title string, content *Element, actions ...*Element) *Element {
 	sheet := Dialog(title, content, actions...).Width(384).Radius(0)
 	sheet.style.tone = sheetSurface
-	sheet.style.card = false
+	sheet.style.flags &^= styleCard
 	return sheet
 }
 
@@ -57,7 +57,7 @@ func (d *Document) ShowSheet(panel *Element) {
 func Drawer(title string, content *Element, actions ...*Element) *Element {
 	drawer := Dialog(title, content, actions...).Padding(34, 24, 24, 24).Radius(14)
 	drawer.style.tone = drawerSurface
-	drawer.style.card = false
+	drawer.style.flags &^= styleCard
 	return drawer
 }
 
@@ -115,7 +115,7 @@ func CommandPalette(doc *Document, title string, commands ...Command) *Element {
 				run(i)
 			}
 		})
-		query.own().onNavigate = func(key string) { list.view.navigate(list, key) }
+		query.ownCanvas().onNavigate = func(key string) { list.view.navigate(list, key) }
 		search := Canvas(16, 16, func(p *Painter) { p.icon(searchIcon, 8, 8, p.theme.Muted) })
 		header := Row(search, query, iconButton(closeIcon, "Close", doc.CloseDialog).Size(24, 24)).Padding(0, 12).Gap(0)
 		header.style.tone = commandSurface
@@ -355,7 +355,7 @@ func InputGroup(input, leading, trailing *Element) *Element {
 }
 
 func styleAddon(e *Element) {
-	if e.kind == kButton && e.style.button == outlinedButton && !e.primary {
+	if e.kind == kButton && e.style.button == outlinedButton && !e.has(flagPrimary) {
 		e.style.button = ghostButton
 	}
 }

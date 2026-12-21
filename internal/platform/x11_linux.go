@@ -34,6 +34,7 @@ const (
 	xExpose           = 12
 	xGraphicsExpose   = 13
 	xDestroy          = 17
+	xUnmap            = 18
 	xMap              = 19
 	xReparent         = 21
 	xConfigure        = 22
@@ -515,8 +516,6 @@ func (b *xBackend) openConn() error {
 	return nil
 }
 
-// Retained X11 pixels stay on the server when a large client upload buffer
-// is discarded. Only pending large buffers set a deadline for the event loop.
 func (b *xBackend) flushMove() {
 	if w := b.moveWin; w != nil {
 		b.moveWin = nil
@@ -540,6 +539,7 @@ func (b *xBackend) flushCoalesced() {
 	b.flushScroll()
 }
 
+// The window keeps its pixels when client and server upload buffers are freed.
 func (b *xBackend) reclaimUploads(now time.Time) time.Duration {
 	next := time.Duration(-1)
 	for _, w := range b.windows {
@@ -655,6 +655,8 @@ func (b *xBackend) emitResizes() {
 		if !left.Empty() && !w.closed {
 			w.emit(Event{Kind: Paint, X: float32(left.Min.X), Y: float32(left.Min.Y), Width: left.Dx(), Height: left.Dy()})
 		}
+		w.unrestored = reuseDamage(w.unrestored, 32)
+		w.restScratch = reuseDamage(w.restScratch, 32)
 	}
 }
 
@@ -745,10 +747,12 @@ func (b *xBackend) event(raw *xEvent) {
 	if r, _, _ := purego.SyscallN(xRaw.filterEvent, b.callArgs[:]...); int32(r) != 0 {
 		return
 	}
-	w := b.windows[a.Window]
-	if a.Kind == xDestroy {
-		w = b.windows[uintptr(raw[5])]
+	id := a.Window
+	// For a notification sent to a parent, the affected window follows it.
+	if a.Kind == xDestroy || (a.Kind == xUnmap && raw[5] != 0) {
+		id = uintptr(raw[5])
 	}
+	w := b.windows[id]
 	if w == nil || w.closed {
 		return
 	}
@@ -772,6 +776,9 @@ func (b *xBackend) event(raw *xEvent) {
 		} else {
 			w.emit(Event{Kind: Paint, X: float32(lost.Min.X), Y: float32(lost.Min.Y), Width: lost.Dx(), Height: lost.Dy()})
 		}
+	case xUnmap:
+		w.releaseUploads()
+		w.graphics.releaseScratch()
 	case xMap:
 		// A remapped window can have lost every server/backbuffer pixel,
 		// even if the window manager supplies no new Configure or Expose.
@@ -1090,7 +1097,8 @@ func (w *xWindow) present(src *image.RGBA, damage []image.Rectangle, origin imag
 	}
 	runtime.KeepAlive(src)
 	runtime.KeepAlive(w)
-	if capacity > xUploadIdleBytes {
+	// A small update can still use a full-width XRender upload band.
+	if capacity > xUploadIdleBytes || w.render.width*w.render.rows*4 > xUploadIdleBytes {
 		w.uploadIdleAt = time.Now().Add(xUploadIdleTime)
 	} else {
 		w.uploadIdleAt = time.Time{}
@@ -1105,6 +1113,7 @@ func (w *xWindow) releaseUploads() {
 		w.img = nil
 	}
 	w.releaseShm()
+	w.render.freeSource(w.b.display)
 	w.imageBytes = 0
 	w.smallUploads = 0
 	w.uploadIdleAt = time.Time{}

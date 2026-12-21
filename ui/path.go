@@ -64,6 +64,25 @@ type fillScratch struct {
 
 var fillScratches = sync.Pool{New: func() any { return new(fillScratch) }}
 
+// Both rasterizers draw image.Opaque with draw.Src over the entire mask,
+// overwriting even the pixels with zero coverage.
+func (fs *fillScratch) resizeMask(r image.Rectangle) {
+	n := r.Dx() * r.Dy()
+	if cap(fs.mask.Pix) < n {
+		fs.mask.Pix = make([]byte, n)
+	} else {
+		fs.mask.Pix = fs.mask.Pix[:n]
+	}
+	fs.mask.Stride, fs.mask.Rect = r.Dx(), r
+}
+
+func (fs *fillScratch) trim() {
+	// The rasterizer also retains one or more 4-byte buffers per pixel.
+	if cap(fs.mask.Pix) > 32<<10 {
+		*fs = fillScratch{}
+	}
+}
+
 // FillPath fills the path with the non-zero winding rule.
 func (p *Painter) FillPath(s *Path, ink Color) {
 	if s == nil || len(s.commands) < 2 || ink.A == 0 {
@@ -84,7 +103,10 @@ func (p *Painter) FillPath(s *Path, ink Color) {
 		return
 	}
 	fs := fillScratches.Get().(*fillScratch)
-	defer fillScratches.Put(fs)
+	defer func() {
+		fs.trim()
+		fillScratches.Put(fs)
+	}()
 	rows := max(1, regionBandBytes/(4*clip.Dx()))
 	for y := clip.Min.Y; y < clip.Max.Y; y += rows {
 		p.fillPathBand(fs, s, ink, image.Rect(clip.Min.X, y, clip.Max.X, min(clip.Max.Y, y+rows)))
@@ -124,15 +146,7 @@ func (p *Painter) fillPathBand(fs *fillScratch, s *Path, ink Color, clip image.R
 	if open {
 		raster.ClosePath()
 	}
-	n := w * h
-	if cap(fs.mask.Pix) < n {
-		fs.mask.Pix = make([]byte, n)
-	} else {
-		clear(fs.mask.Pix[:n])
-		fs.mask.Pix = fs.mask.Pix[:n]
-	}
-	fs.mask.Stride = w
-	fs.mask.Rect = image.Rect(0, 0, w, h)
+	fs.resizeMask(image.Rect(0, 0, w, h))
 	raster.Draw(&fs.mask, fs.mask.Rect, image.Opaque, image.Point{})
 	p.blendMask(&fs.mask, clip.Min, ink)
 }
@@ -149,11 +163,23 @@ type strokeScratch struct {
 	outline  []Point
 	starts   []int
 	min, max Point
-	raster   vector.Rasterizer
-	mask     image.Alpha // reused for strokes too large to cache
+	fillScratch
 }
 
 var strokeScratches = sync.Pool{New: func() any { return new(strokeScratch) }}
+
+func (b *strokeScratch) trim() {
+	b.fillScratch.trim()
+	if cap(b.points) > 4096 {
+		b.points = nil
+	}
+	if cap(b.outline) > 4096 {
+		b.outline = nil
+	}
+	if cap(b.starts) > 4096 {
+		b.starts = nil
+	}
+}
 
 // unitCircle samples the circle at 1/64 turns; discs pick every n-th point.
 var unitCircle = func() (c [64]Point) {
@@ -180,7 +206,8 @@ type strokeKey struct {
 
 type strokeMask struct {
 	commands []pathCommand
-	mask     *image.Alpha
+	pix      []byte
+	rect     image.Rectangle
 	bytes    int
 }
 
@@ -235,30 +262,31 @@ func (p *Painter) StrokePath(s *Path, width float32, ink Color) {
 	strokeCache.Lock()
 	cached := strokeCache.masks[key]
 	strokeCache.Unlock()
-	var mask *image.Alpha
+	var mask image.Alpha
 	if cached != nil && slices.Equal(cached.commands, s.commands) {
-		mask = cached.mask
+		mask = image.Alpha{Pix: cached.pix, Rect: cached.rect, Stride: cached.rect.Dx()}
 	} else {
 		b := strokeScratches.Get().(*strokeScratch)
-		defer strokeScratches.Put(b)
+		defer func() {
+			b.trim()
+			strokeScratches.Put(b)
+		}()
 		r := b.build(s, width, p.scale, Point{float32(qx) / strokeOriginSamples, float32(qy) / strokeOriginSamples})
 		if r.Empty() {
 			return
 		}
-		if r.Dx()*r.Dy() <= strokeCachedPixels {
-			mask = image.NewAlpha(r)
-		} else {
-			if n := r.Dx() * r.Dy(); cap(b.mask.Pix) < n {
-				b.mask.Pix = make([]byte, n)
-			} else {
-				clear(b.mask.Pix[:n])
-				b.mask.Pix = b.mask.Pix[:n]
-			}
-			b.mask.Stride, b.mask.Rect = r.Dx(), r
-			mask = &b.mask
+		// Draw through the pooled Alpha header. Only the pixels of a cached
+		// stroke need separate storage, never shared with the next raster.
+		cache := r.Dx()*r.Dy() <= strokeCachedPixels
+		reusable := b.mask
+		if cache {
+			b.mask.Pix = nil
 		}
-		b.rasterize(mask)
-		if mask != &b.mask {
+		b.resizeMask(r)
+		b.rasterize(&b.mask)
+		mask = b.mask
+		if cache {
+			b.mask = reusable
 			entryBytes := len(mask.Pix) + len(s.commands)*int(unsafe.Sizeof(pathCommand{}))
 			if entryBytes <= strokeCacheBytes {
 				strokeCache.Lock()
@@ -286,13 +314,13 @@ func (p *Painter) StrokePath(s *Path, width float32, ink Color) {
 				if _, exists := strokeCache.masks[key]; !exists {
 					strokeCache.order = append(strokeCache.order, key)
 				}
-				strokeCache.masks[key] = &strokeMask{slices.Clone(s.commands), mask, entryBytes}
+				strokeCache.masks[key] = &strokeMask{slices.Clone(s.commands), mask.Pix, r, entryBytes}
 				strokeCache.bytes += entryBytes
 				strokeCache.Unlock()
 			}
 		}
 	}
-	p.blendMask(mask, image.Pt(int(bx), int(by)), ink)
+	p.blendMask(&mask, image.Pt(int(bx), int(by)), ink)
 }
 
 // blendMask blends ink through mask, whose origin lies at device pixel at.
@@ -307,14 +335,25 @@ func (p *Painter) blendMask(mask *image.Alpha, at image.Point, ink Color) {
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		row := p.dst.Pix[p.dst.PixOffset(r.Min.X, y):p.dst.PixOffset(r.Max.X, y)]
 		coverage := mask.Pix[mask.PixOffset(r.Min.X-at.X, y-at.Y):][:r.Dx()]
+		if ink.A == 255 {
+			for x, v := range coverage {
+				if v == 0 {
+					continue
+				}
+				if v == 255 {
+					binary.LittleEndian.PutUint32(row[4*x:], solid)
+				} else {
+					blendPacked(row[4*x:4*x+4], lanes, uint64(v))
+				}
+			}
+			continue
+		}
 		for x, v := range coverage {
 			if v == 0 {
 				continue
 			}
 			alpha := (uint32(v)*uint32(ink.A) + 127) / 255
-			if alpha == 255 {
-				binary.LittleEndian.PutUint32(row[4*x:], solid)
-			} else if alpha != 0 {
+			if alpha != 0 {
 				blendPacked(row[4*x:4*x+4], lanes, uint64(alpha))
 			}
 		}

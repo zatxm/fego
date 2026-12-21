@@ -138,6 +138,7 @@ func (w *waylandWindow) releaseBuffers() {
 		}
 	}
 	w.front, w.painting = nil, nil
+	w.staleA, w.staleB = nil, nil
 	w.changed.count = 0
 }
 
@@ -164,6 +165,13 @@ func (w *waylandWindow) PresentationReady() bool {
 
 func (w *waylandWindow) beginBuffer() *waylandBuffer {
 	return w.beginBufferSkip(nil)
+}
+
+func reuseStaleRects(rects []image.Rectangle) []image.Rectangle {
+	if cap(rects) > 64 {
+		return nil
+	}
+	return rects[:0]
 }
 
 func (w *waylandWindow) beginBufferSkip(skip []image.Rectangle) *waylandBuffer {
@@ -219,10 +227,10 @@ func (w *waylandWindow) beginBufferSkip(skip []image.Rectangle) *waylandBuffer {
 				}
 				cur, next = next, cur[:0]
 			}
-			w.staleA, w.staleB = cur[:0], next[:0]
 			for _, r := range cur {
 				draw.Draw(&buf.img, r, &w.front.img, r.Min, draw.Src)
 			}
+			w.staleA, w.staleB = reuseStaleRects(cur), reuseStaleRects(next)
 		}
 	}
 	buf.stale.count = 0
@@ -237,9 +245,9 @@ func (w *waylandWindow) commitBuffer() {
 		return
 	}
 	w.painting = nil
-	if w.decorDirty {
+	if w.decorDirty != decorClean {
 		w.paintDecor(&buf.img)
-		w.decorDirty = false
+		w.decorDirty = decorClean
 	}
 	if w.front == nil {
 		w.changed.add(buf.img.Rect)
@@ -289,7 +297,7 @@ func (w *waylandWindow) PresentDirect(damage []image.Rectangle, paint func(*imag
 		}
 		w.direct = true
 		damage = []image.Rectangle{buf.content.Rect}
-		w.decorDirty, w.released = true, false
+		w.decorDirty, w.released = decorFull, false
 		for _, r := range damage {
 			r = r.Intersect(buf.content.Rect)
 			if r.Empty() {

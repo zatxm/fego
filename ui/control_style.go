@@ -98,7 +98,7 @@ func (p *Painter) frame(r Rect, radius float32, border, fill Color) {
 
 func backgroundUnder(t *Theme, e *Element) Color {
 	for p := e.parent; p != nil; p = p.parent {
-		if p.style.bgSet && p.style.bg.A == 255 {
+		if p.style.has(styleBgSet) && p.style.bg.A == 255 {
 			return p.style.bg
 		}
 		switch p.style.tone {
@@ -111,7 +111,7 @@ func backgroundUnder(t *Theme, e *Element) Color {
 		case commandSurface:
 			return t.Surface
 		}
-		if p.style.card {
+		if p.style.has(styleCard) {
 			return t.Surface
 		}
 	}
@@ -132,13 +132,13 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 	outline := false
 	switch s.button {
 	case outlinedButton:
-		fill, outline = fieldSurface(t, e), !e.primary
-		if e.primary {
+		fill, outline = fieldSurface(t, e), !e.has(flagPrimary)
+		if e.has(flagPrimary) {
 			fill, ink = t.Accent, t.AccentText
 		}
 	case tabButton:
 		ink = t.Muted
-		if e.primary {
+		if e.has(flagPrimary) {
 			fill, ink = t.Background, t.Text
 			if t.InputBorder.A < 255 {
 				fill, outline = fieldSurface(t, e), true
@@ -146,7 +146,7 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 			}
 		}
 	case segmentButton, sidebarButton:
-		if e.primary {
+		if e.has(flagPrimary) {
 			fill = t.Raised
 		}
 	case linkButton, outsideDayButton:
@@ -154,13 +154,13 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 	case todayButton:
 		fill = t.Raised
 	}
-	if (s.button == dayButton || s.button == todayButton || s.button == outsideDayButton) && e.primary {
+	if (s.button == dayButton || s.button == todayButton || s.button == outsideDayButton) && e.has(flagPrimary) {
 		fill, ink = t.Accent, t.AccentText
 	}
-	if s.bgSet {
+	if s.has(styleBgSet) {
 		fill = s.bg
 	}
-	selected := e.primary && (s.button == outlinedButton || s.button == dayButton || s.button == todayButton || s.button == outsideDayButton)
+	selected := e.has(flagPrimary) && (s.button == outlinedButton || s.button == dayButton || s.button == todayButton || s.button == outsideDayButton)
 	hover := !disabled && (v.hover == e || v.pressed == e)
 	if disabled {
 		base := backgroundUnder(t, e)
@@ -195,7 +195,7 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 		return
 	}
 	font := v.font(e)
-	tw, th := v.text.Measure(e.text, font, s.bold)
+	tw, th := v.text.Measure(e.text, font, s.has(styleBold))
 	x, y := r.X+(r.W-tw)/2, r.Y+r.H/2
 	switch s.button {
 	case linkButton, sidebarButton, accordionButton:
@@ -211,13 +211,13 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 				ix = x + tw + 12
 			}
 		}
-		if s.button == accordionButton && e.primary {
+		if s.button == accordionButton && e.has(flagPrimary) {
 			icon = chevronUp
 		}
 		p.icon(icon, ix, y, ink)
 	}
 	if e.text != "" {
-		p.Label(e.text, x, y-th/2, font, ink, s.bold)
+		p.Label(e.text, x, y-th/2, font, ink, s.has(styleBold))
 		if hover && (s.button == linkButton || s.button == accordionButton) {
 			p.Rect(Rect{x, y + th/2, tw, 1}, ink)
 		}
