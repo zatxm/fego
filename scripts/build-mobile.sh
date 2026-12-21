@@ -102,12 +102,18 @@ ios|ios-framework)
     cp "$root/mobile/ios/Info.plist" "$app/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $app_id" "$app/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion $deployment" "$app/Info.plist"
-    if [[ "$sdk" == iphoneos ]]; then
+    platform=iPhoneOS
+    if [[ "$sdk" == iphonesimulator ]]; then platform=iPhoneSimulator; fi
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleSupportedPlatforms" "$app/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" "$app/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms:0 string $platform" "$app/Info.plist"
+    if [[ "$sdk" == iphoneos && "${IOS_UNSIGNED:-0}" != 1 && ( -n "${IOS_IDENTITY:-}" || -n "${IOS_PROFILE:-}" || -n "${IOS_ENTITLEMENTS:-}" ) ]]; then
       cp "${IOS_PROFILE:?set IOS_PROFILE to the provisioning profile}" "$app/embedded.mobileprovision"
       codesign --force --sign "${IOS_IDENTITY:?set IOS_IDENTITY}" --entitlements "${IOS_ENTITLEMENTS:?set IOS_ENTITLEMENTS}" "$app"
     else
-      codesign -s - --force "$app"
+      codesign --force --sign - "$app"
     fi
+    codesign --verify --deep --strict "$app"
     (cd "$tmp" && zip -qr app.ipa Payload)
     cp "$tmp/app.ipa" "$out"
   fi
