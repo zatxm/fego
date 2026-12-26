@@ -38,3 +38,11 @@ APPLE_SDK=iphoneos IOS_UNSIGNED=1 scripts/build-mobile.sh ios ./examples/mobile 
 ```
 
 For a signed device app, set `FEGO_APP_ID`, `IOS_PROFILE`, `IOS_IDENTITY` and `IOS_ENTITLEMENTS` to matching provisioning and signing values. Then run `scripts/build-mobile.sh ios ./examples/mobile Fego.ipa`. [Xcode](https://developer.apple.com/xcode/)
+
+## QR scanner
+
+Build the [scanner example](../examples/qr/main.go) with `./examples/qr` in place of `./examples/mobile`. The helper adds camera declarations when the Go program imports `github.com/zatxm/fego/v26/qr`. Permission is requested only when opening the camera. Switching cameras and the flashlight are offered when available. Putting the app in the background cancels scanning.
+
+For custom builds, include all Java files under `mobile/android/org/fego` and declare `android.permission.CAMERA`. Mark the camera and autofocus features optional if users can import images without a camera. For an iOS framework host, link AVFoundation, CoreMedia and CoreVideo and add a localized `NSCameraUsageDescription` to the app’s Info.plist.
+
+Use `Options.PickImage` to open your app's file or photo picker after closing the scanner. Decode the selected image in a worker and dispatch the result using the mounted document's `Dispatcher()`, obtained on the UI thread. Handle `qr.ErrPermission` and `qr.ErrCamera` by offering image selection directly.

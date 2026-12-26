@@ -38,6 +38,9 @@ pkg,tmp=sys.argv[1:]
 with open(tmp+'/overlay.json','w') as f:
     json.dump({'Replace':{os.path.join(pkg,'zz_fego_bootstrap.go'):tmp+'/start.go'}},f)
 PY
+deps=$(GOOS="$mobile_os" GOARCH=arm64 CGO_ENABLED=1 go list -deps "$package")
+camera=0
+if grep -Fxq 'github.com/zatxm/fego/v26/qr' <<<"$deps"; then camera=1; fi
 build=(go build -overlay "$tmp/overlay.json" -trimpath -ldflags '-s -w')
 case "$target" in
 android)
@@ -59,7 +62,16 @@ android)
   javac --release 8 -classpath "$android_jar" -d "$tmp/classes" "$root"/mobile/android/org/fego/*.java
   jar cf "$tmp/classes.jar" -C "$tmp/classes" .
   "$tools/d8" --min-api 23 --lib "$android_jar" --output "$tmp/apk" "$tmp/classes.jar"
-  "$tools/aapt2" link -I "$android_jar" --manifest "$root/mobile/android/AndroidManifest.xml" --target-sdk-version "$api" --rename-manifest-package "$app_id" -o "$tmp/base.apk"
+  manifest="$root/mobile/android/AndroidManifest.xml"
+  if (( camera )); then
+    sed '/<application/i\
+  <uses-permission android:name="android.permission.CAMERA"/>\
+  <uses-feature android:name="android.hardware.camera" android:required="false"/>\
+  <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
+' "$manifest" > "$tmp/AndroidManifest.xml"
+    manifest="$tmp/AndroidManifest.xml"
+  fi
+  "$tools/aapt2" link -I "$android_jar" --manifest "$manifest" --target-sdk-version "$api" --rename-manifest-package "$app_id" -o "$tmp/base.apk"
   (cd "$tmp/apk" && zip -q -0 -r "$tmp/base.apk" classes.dex lib)
   "$tools/zipalign" -P 16 -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
   key=${FEGO_KEYSTORE:-$HOME/.android/debug.keystore}
@@ -98,8 +110,13 @@ ios|ios-framework)
   else
     app="$tmp/Payload/Fego.app"
     mkdir -p "$app"
-    "$CC" -isysroot "$sysroot" -target "$triple" -fobjc-arc "$root/mobile/ios/main.m" -I"$root/mobile/ios" "$tmp/FegoMobile.a" -framework UIKit -framework CoreText -framework QuartzCore -framework CoreGraphics -framework Foundation -framework CoreFoundation -framework Security -lresolv -o "$app/Fego"
+    frameworks=(-framework UIKit)
+    if (( camera )); then frameworks+=(-framework AVFoundation -framework CoreMedia -framework CoreVideo); fi
+    "$CC" -isysroot "$sysroot" -target "$triple" -fobjc-arc "$root/mobile/ios/main.m" -I"$root/mobile/ios" "$tmp/FegoMobile.a" "${frameworks[@]}" -framework CoreText -framework QuartzCore -framework CoreGraphics -framework Foundation -framework CoreFoundation -framework Security -lresolv -o "$app/Fego"
     cp "$root/mobile/ios/Info.plist" "$app/Info.plist"
+    if (( camera )); then
+      /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Scan QR codes on this device." "$app/Info.plist"
+    fi
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $app_id" "$app/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion $deployment" "$app/Info.plist"
     platform=iPhoneOS

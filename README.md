@@ -107,6 +107,14 @@ python3 -m http.server 8080 --directory /tmp/fego-web
 
 Open `http://localhost:8080`. The app mounts into the element with ID `fego`. Give that element a height and add `data-fego-fill` to have windows follow its dimensions. Serve `wasm_exec.js` from the same Go toolchain used to build the app. The demo accepts `?dark` for the dark theme and `?video=sample.webm` if you place that file next to `app.wasm`.
 
+## QR codes
+
+The optional [qr package](qr) reads one code locally. Use `qr.Decode` for PNG or JPEG bytes, `qr.DecodeFile` for a local file, or `qr.DecodeImage` for an existing image. The decoder accepts up to 16 megapixels and 32 MiB of encoded data.
+
+Open `qr.ShowCamera` from a button in a mounted window. The [example](examples/qr/main.go) handles success, cancellation and errors without printing the result. Pass `Options.PickImage` to offer your own photo picker. Validate the decoded text before acting on it. See [mobile setup](docs/mobile.md#qr-scanner) for permissions. A macOS app bundle needs `NSCameraUsageDescription` to use the camera.
+
+On desktops, call `qr.ScanScreen(ctx)` from a worker after a user gesture. Windows and X11 read the visible desktop. macOS prompts for a selection. Wayland uses the desktop screenshot portal, which may save the image according to desktop settings. Browser builds support image decoding only.
+
 ## System tray and multiple windows
 
 Run `go run ./examples/tray` inside a desktop session with tray support. The example starts in the tray, opens a window from its menu and keeps running after that window closes. Choose **Quit** from the tray to exit.

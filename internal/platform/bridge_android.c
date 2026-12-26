@@ -203,3 +203,20 @@ JNIEXPORT void JNICALL Java_org_fego_FegoActivity_event(JNIEnv *env, jclass cls,
     if (p)
         (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
 }
+
+// Reuse the Activity class loaded by JNI_OnLoad; FindClass on a Go worker
+// thread would use the system class loader instead of the application's.
+int fe_camera_control(long long id, int action) {
+    if (!vm) return 0;
+    JNIEnv *env = NULL;
+    int attach = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attach && (*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return 0;
+    jmethodID control = (*env)->GetStaticMethodID(env, host, "camera", "(JI)Z");
+    int ok = control && (*env)->CallStaticBooleanMethod(env, host, control, (jlong)id, action);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        ok = 0;
+    }
+    if (attach) (*vm)->DetachCurrentThread(vm);
+    return ok;
+}

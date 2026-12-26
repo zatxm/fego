@@ -107,6 +107,14 @@ python3 -m http.server 8080 --directory /tmp/fego-web
 
 打开 `http://localhost:8080`。窗口挂载到 ID 为 `fego` 的元素。为挂载元素设置高度并添加 `data-fego-fill`，窗口尺寸就会随容器调整。`wasm_exec.js` 需要来自构建应用时使用的 Go 工具链。用 `?dark` 切换深色主题。把 `sample.webm` 放在 `app.wasm` 旁后，可用 `?video=sample.webm` 打开视频标签页。
 
+## 扫描二维码
+
+按需引入 [qr 包](qr)，在本机识别单个二维码。用 `qr.Decode` 读取 PNG 或 JPEG 数据，`qr.DecodeFile` 读取本地文件，`qr.DecodeImage` 读取已有图像。图片上限为 1,677 万像素，编码后的文件上限为 32 MiB。
+
+在窗口按钮的点击回调中调用 `qr.ShowCamera`。可用 `Options.PickImage` 接入应用自己的相册或图片选择器。[扫码示例](examples/qr/main.go) 演示了成功、取消和失败处理，不输出识别内容。请在使用结果前校验内容。手机端权限见[构建说明](docs/mobile.md#qr-scanner)。macOS 应用使用相机前需在 Info.plist 中填写 `NSCameraUsageDescription`。
+
+桌面端可在用户点击后异步调用 `qr.ScanScreen(ctx)`。Windows 和 X11 识别当前桌面，macOS 可框选区域，Wayland 通过系统截图对话框授权，桌面环境可能按其设置保留截图。浏览器端仅支持图片识别。
+
 ## 系统托盘与多窗口
 
 在支持托盘的桌面会话运行 `go run ./examples/tray`。示例从托盘启动，可以通过菜单打开窗口。关闭窗口后应用仍在后台运行，从托盘选择 **Quit** 可退出。

@@ -41,6 +41,7 @@ public final class FegoActivity extends Activity {
     return s.getBytes(StandardCharsets.UTF_8);
   }
 
+  FegoCamera camera;
   Surface surface;
   Editor editor;
   FrameLayout root;
@@ -85,6 +86,7 @@ public final class FegoActivity extends Activity {
 
   @Override
   public void onBackPressed() {
+    if (camera != null) { camera.close(-2); return; }
     event(5, null, 0, 0);
     surface.postInvalidateOnAnimation();
   }
@@ -99,7 +101,14 @@ public final class FegoActivity extends Activity {
   }
 
   @Override
+  public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+    super.onRequestPermissionsResult(request, permissions, results);
+    if (camera != null && request == FegoCamera.PERMISSION) camera.permission(results);
+  }
+
+  @Override
   protected void onStop() {
+    if (camera != null) camera.close(-2);
     surface.releaseTiles();
     super.onStop();
   }
@@ -228,6 +237,12 @@ public final class FegoActivity extends Activity {
       setFocusableInTouchMode(true);
       setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
       access = new FegoAccess(this);
+    }
+
+    static boolean camera(long id, int action) {
+      Surface view = current.get();
+      if (view == null) return false;
+      return new Handler(Looper.getMainLooper()).post(() -> FegoCamera.control(view.app, id, action));
     }
 
     static Surface currentView() {

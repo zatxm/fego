@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 新增可选的 `qr` 包，支持图片识别、相机扫码和桌面屏幕识别。手机端支持切换摄像头和手电筒，退出扫码或切到后台时释放相机。
+
 - 最低 Go 版本升至 1.27.5，更新 `golang.org/x/image`、`golang.org/x/sys` 和 `golang.org/x/text`。
 
 - Linux 新增原生 Wayland 后端。设置 `FEGO_BACKEND=wayland` 可启用分数缩放、共享内存局部重绘和可选 EGL 呈现。启动失败时回退到 X11。

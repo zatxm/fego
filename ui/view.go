@@ -73,6 +73,18 @@ func (d *Document) newMonospace() *fonttext.System {
 	return nil
 }
 
+// Dispatcher returns the owning window's thread-safe Update function. Obtain
+// it on the UI thread before starting a worker. It returns nil if unmounted
+// or if a custom host does not implement Update.
+func (d *Document) Dispatcher() func(func()) {
+	if d.live != nil {
+		if host, ok := d.live.host.(interface{ Update(func()) }); ok {
+			return host.Update
+		}
+	}
+	return nil
+}
+
 func (d *Document) Mount(host fego.Host) fego.View {
 	if d.live != nil || d.root.view != nil || d.root.parent != nil {
 		panic("ui: a Document belongs to one window")

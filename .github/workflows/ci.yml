@@ -67,8 +67,9 @@ jobs:
 
       - name: Build the Android example (arm64 and amd64)
         if: runner.os == 'Linux'
-        run: >-
+        run: |
           scripts/build-mobile.sh android ./examples/mobile "$RUNNER_TEMP/Fego.apk"
+          scripts/build-mobile.sh android ./examples/qr "$RUNNER_TEMP/FegoQR.apk"
         env:
           FEGO_APP_ID: com.zatxm.fego.demo
       - name: Build iOS arm64 example, framework and simulator IPA
@@ -79,6 +80,7 @@ jobs:
         run: |
           scripts/build-mobile.sh ios-framework ./examples/mobile "$RUNNER_TEMP/FegoMobile.framework"
           APPLE_SDK=iphonesimulator scripts/build-mobile.sh ios ./examples/mobile dist/Fego-iOS-Simulator.ipa
+          APPLE_SDK=iphonesimulator scripts/build-mobile.sh ios ./examples/qr "$RUNNER_TEMP/FegoQR.ipa"
       - name: Build signed iOS device IPA
         id: sign-ios
         if: runner.os == 'macOS' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && env.HAS_IOS_SIGNING_KEY == 'true'
