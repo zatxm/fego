@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 修复 `ui.Segmented` 首尾选项在选中或悬停时与分隔线之间的空隙，保留控件外侧圆角。
+
 - 新增可选的 `qr` 包，支持图片识别、相机扫码和桌面屏幕识别。手机端支持切换摄像头和手电筒，退出扫码或切到后台时释放相机。
 
 - 最低 Go 版本升至 1.27.5，更新 `golang.org/x/image`、`golang.org/x/sys` 和 `golang.org/x/text`。

@@ -188,7 +188,15 @@ func (v *view) paintButton(p *Painter, e *Element, r Rect, ink, border Color, di
 	if outline {
 		p.frame(r, s.radius, border, fill)
 	} else if fill.A != 0 {
-		p.RoundRect(r, s.radius, fill)
+		bounds := r
+		if s.button == segmentButton && s.radius > 0 && len(e.parent.children) > 1 {
+			// Extend the inner corners past the button clip to meet the divider squarely.
+			bounds.W += s.radius
+			if e != e.parent.children[0] {
+				bounds.X -= s.radius
+			}
+		}
+		p.RoundRect(bounds, s.radius, fill)
 	}
 	if e.busy != nil {
 		v.paintBusy(p, e, r, ink)

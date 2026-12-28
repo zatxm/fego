@@ -73,6 +73,28 @@ func TestTabsSegmentsAndAccordion(t *testing.T) {
 	}
 }
 
+func TestSegmentCornersAtDividers(t *testing.T) {
+	seg := Segmented([]string{"A", "B", "C"}, 0)
+	v := NewTester(Row(seg.Width(242)), 500, 100)
+	defer v.Close()
+	for _, scale := range []float32{1, 1.25, 2} {
+		v.Scale = scale
+		v.Send(fego.Event{Kind: fego.Resize})
+		first := seg.buttons[0].Bounds().pixels(scale)
+		last := seg.buttons[2].Bounds().pixels(scale)
+		v.Send(fego.Event{Kind: fego.PointerMove, X: float32(last.Min.X + 10), Y: float32(last.Min.Y + 10)})
+		img := v.Snapshot()
+		for _, y := range []int{first.Min.Y + 1, first.Max.Y - 2} {
+			if img.RGBAAt(first.Max.X-2, y) != Light.Raised || img.RGBAAt(last.Min.X+2, y) != Light.Raised {
+				t.Errorf("selected or hovered segment leaves a gap at scale %g, y=%d", scale, y)
+			}
+			if img.RGBAAt(first.Min.X+1, y) == Light.Raised || img.RGBAAt(last.Max.X-2, y) == Light.Raised {
+				t.Errorf("outer corners lost their rounding at scale %g, y=%d", scale, y)
+			}
+		}
+	}
+}
+
 func TestSegmentWidthWrappedLabelAndDisabledCanvas(t *testing.T) {
 	label := WrappedText("alpha beta gamma delta epsilon")
 	col := Column(label).Width(80)
