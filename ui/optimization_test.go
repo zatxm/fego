@@ -320,10 +320,16 @@ func imageReference(p *Painter, img image.Image, r Rect) {
 		return
 	}
 	src := img.Bounds()
+	sample := func(i, src, dst int) int {
+		if src > dst {
+			return (2*i + 1) * src / (2 * dst)
+		}
+		return i * src / dst
+	}
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
-		sy := src.Min.Y + (y-dst.Min.Y)*src.Dy()/max(dst.Dy(), 1)
+		sy := src.Min.Y + sample(y-dst.Min.Y, src.Dy(), dst.Dy())
 		for x := clip.Min.X; x < clip.Max.X; x++ {
-			sx := src.Min.X + (x-dst.Min.X)*src.Dx()/max(dst.Dx(), 1)
+			sx := src.Min.X + sample(x-dst.Min.X, src.Dx(), dst.Dx())
 			c := color.NRGBAModel.Convert(img.At(sx, sy)).(color.NRGBA)
 			p.pixel(x, y, Color{R: c.R, G: c.G, B: c.B, A: c.A})
 		}

@@ -639,15 +639,23 @@ func opaquePixels(pixels []byte, stride, left, right, top, bottom int) bool {
 	return true
 }
 
-func (p *Painter) opaqueImage(pixels []byte, stride int, dst, clip image.Rectangle, sw, sh int) {
+// Sample the center of each destination pixel when shrinking. Sampling its
+// top-left corner systematically drops the right and bottom edges of icons.
+func imageSampleBias(src, dst int) int {
+	if src > dst {
+		return src / 2
+	}
+	return 0
+}
+
+func (p *Painter) opaqueImage(pixels []byte, stride int, dst, clip image.Rectangle, sw, sh, startX, biasY int) {
 	dw, dh := dst.Dx(), dst.Dy()
-	start := (clip.Min.X - dst.Min.X) * sw
 	step, remainder := 4*(sw/dw), sw%dw
-	first, phase := 4*(start/dw), start%dw
+	first, phase := 4*(startX/dw), startX%dw
 	previousY := -1
 	var previous []byte
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
-		sy := (y - dst.Min.Y) * sh / dh
+		sy := ((y-dst.Min.Y)*sh + biasY) / dh
 		row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
 		if sy == previousY {
 			copy(row, previous)
@@ -707,7 +715,8 @@ func (p *Painter) Image(img image.Image, r Rect) {
 	}
 	sw, sh := src.Dx(), src.Dy()
 	dw, dh := max(dst.Dx(), 1), max(dst.Dy(), 1)
-	startX := (clip.Min.X - dst.Min.X) * sw
+	biasX, biasY := imageSampleBias(sw, dw), imageSampleBias(sh, dh)
+	startX := (clip.Min.X-dst.Min.X)*sw + biasX
 	initSX, initRem := src.Min.X+startX/dw, startX%dw
 	stepX, modX := sw/dw, sw%dw
 	switch img := img.(type) {
@@ -724,17 +733,17 @@ func (p *Painter) Image(img image.Image, r Rect) {
 		// A native upload band only samples part of the source. Check opacity
 		// there, so a small repaint doesn't rescan an entire photo or video.
 		left := initSX - src.Min.X
-		right := (clip.Max.X-1-dst.Min.X)*sw/dw + 1
-		top := (clip.Min.Y - dst.Min.Y) * sh / dh
-		bottom := (clip.Max.Y-1-dst.Min.Y)*sh/dh + 1
+		right := ((clip.Max.X-1-dst.Min.X)*sw+biasX)/dw + 1
+		top := ((clip.Min.Y-dst.Min.Y)*sh + biasY) / dh
+		bottom := ((clip.Max.Y-1-dst.Min.Y)*sh+biasY)/dh + 1
 		// For thumbnails, checking alpha at each sampled pixel costs less
 		// than scanning all the rows and columns skipped by downsampling.
 		if sw <= 2*dw && sh <= 2*dh && opaquePixels(pixels, stride, left, right, top, bottom) {
-			p.opaqueImage(pixels, stride, dst, clip, sw, sh)
+			p.opaqueImage(pixels, stride, dst, clip, sw, sh, startX, biasY)
 			return
 		}
 		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := (y - dst.Min.Y) * sh / dh
+			sy := ((y-dst.Min.Y)*sh + biasY) / dh
 			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
 			source := pixels[sy*stride:]
 			srcOff, rem := 4*left, initRem
@@ -766,7 +775,7 @@ func (p *Painter) Image(img image.Image, r Rect) {
 		previousY := src.Min.Y - 1
 		var previous []byte
 		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			sy := src.Min.Y + ((y-dst.Min.Y)*sh+biasY)/dh
 			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
 			if sy == previousY {
 				copy(row, previous)
@@ -811,7 +820,7 @@ func (p *Painter) Image(img image.Image, r Rect) {
 		previousY := src.Min.Y - 1
 		var previous []byte
 		for y := clip.Min.Y; y < clip.Max.Y; y++ {
-			sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+			sy := src.Min.Y + ((y-dst.Min.Y)*sh+biasY)/dh
 			row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
 			if sy == previousY {
 				copy(row, previous)
@@ -836,7 +845,7 @@ func (p *Painter) Image(img image.Image, r Rect) {
 		return
 	}
 	for y := clip.Min.Y; y < clip.Max.Y; y++ {
-		sy := src.Min.Y + (y-dst.Min.Y)*sh/dh
+		sy := src.Min.Y + ((y-dst.Min.Y)*sh+biasY)/dh
 		row := p.dst.Pix[p.dst.PixOffset(clip.Min.X, y):p.dst.PixOffset(clip.Max.X, y)]
 		sx, rem := initSX, initRem
 		for i := 0; i+3 < len(row); i += 4 {

@@ -464,6 +464,27 @@ func TestAccessibilityActionsPrivacyAndModalBoundary(t *testing.T) {
 	}
 }
 
+func TestImageDownscaleKeepsThinEdges(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(32, 24, 64, 48))
+	for y := range 24 {
+		for x := range 32 {
+			src.SetNRGBA(32+x, 24+y, color.NRGBA{uint8(x), uint8(y), 0, 255})
+		}
+	}
+	r := Rect{W: 24, H: 18}
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		b := r.pixels(scale)
+		for _, clip := range []image.Rectangle{b, image.Rect(b.Max.X-1, b.Max.Y-1, b.Max.X, b.Max.Y)} {
+			out := image.NewRGBA(b)
+			p := Painter{dst: out, clip: clip, scale: scale}
+			p.Image(src, r)
+			if got := out.RGBAAt(b.Max.X-1, b.Max.Y-1); got != (color.RGBA{31, 23, 0, 255}) {
+				t.Errorf("scale=%g clip=%v bottom-right pixel=%v", scale, clip, got)
+			}
+		}
+	}
+}
+
 func TestOpaqueImageSamplingIgnoresClip(t *testing.T) {
 	src := image.NewRGBA(image.Rect(3, 7, 10, 12))
 	for i := range src.Pix {
