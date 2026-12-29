@@ -906,6 +906,10 @@ func darkBackground(c Color) bool {
 	return 299*int(c.R)+587*int(c.G)+114*int(c.B) < 128000
 }
 
+func (e *Element) isField() bool {
+	return e.kind == kInput || e.kind == kEditor || e.kind == kSelect
+}
+
 func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	if e.has(flagHidden) || !e.rect.pixels(v.scale).Inset(-e.paintPadding(v.scale)).Overlaps(p.clip) {
 		return
@@ -918,7 +922,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		r = floatingFrame(r)
 		title = v.floatingTitleBounds(p, caption, r)
 	}
-	v.paintFocus(p, e, r, title)
+	v.paintFocus(p, e, r)
 	p.clip = p.clip.Intersect(e.clip.pixels(v.scale))
 	fieldClip := p.clip
 	disabled = disabled || e.has(flagDisabled)
@@ -964,17 +968,20 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		bg = t.Surface
 	}
 	border := t.Border
-	if e.kind == kInput || e.kind == kEditor || e.kind == kSelect ||
+	if e.isField() ||
 		(e.kind == kButton && e.style.button == outlinedButton && !e.has(flagPrimary)) || s.tone == groupSurface || e.kind == kCheck || e.kind == kRadio || e.kind == kSwitch {
 		border = t.InputBorder
 	}
 	if s.has(styleBorderSet) && s.border.A != 0 {
 		border = s.border
 	}
-	if !disabled && v.hover == e && e.onHover == nil {
+	if !disabled && v.hover == e && e.onHover == nil && !e.isField() && s.tone != groupSurface {
 		border = mix(border, t.Ring, .45)
 	}
-	if v.focused == e && (v.focusVisible || e.kind == kInput || e.kind == kEditor) {
+	if v.focused == e && (v.focusVisible || e.isField()) {
+		border = t.Ring
+	}
+	if f := v.focused; s.tone == groupSurface && f != nil && f.parent == e && f.isField() {
 		border = t.Ring
 	}
 	if s.has(styleCard) {
@@ -1001,12 +1008,9 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 	}
 	// A transparent border color removes the border instead of filling the
 	// element with the theme border under a translucent background.
-	if s.tone == groupSurface && v.focusVisible && v.focused != nil && v.focused.parent == e {
-		border = t.Ring
-	}
 	if s.tone == groupSurface || s.tone == segmentSurface {
 		p.frame(r, s.radius, border, bg)
-	} else if s.has(styleCard) && !s.has(styleBorderSet) || s.has(styleBorderSet) && s.border.A != 0 {
+	} else if s.has(styleCard) && !s.has(styleBorderSet) || !e.isField() && s.has(styleBorderSet) && s.border.A != 0 {
 		inner := Rect{r.X + 1, r.Y + 1, r.W - 2, r.H - 2}
 		// A damaged area inside the opaque center cannot contain border pixels.
 		// Skip painting the border underneath pixels the surface replaces.
@@ -1143,12 +1147,8 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 			}
 			break
 		}
-		bc := border
-		if v.focused == e {
-			bc = t.Ring
-		}
 		if e.parent == nil || e.parent.style.tone != groupSurface && e.parent.style.tone != commandSurface {
-			p.frame(r, s.radius, bc, fieldSurface(t, e))
+			p.frame(r, s.radius, border, fieldSurface(t, e))
 		}
 		inner := v.inputInner(e)
 		if e.kind == kEditor {
@@ -1280,7 +1280,7 @@ func (v *view) paint(p *Painter, e *Element, disabled bool) {
 		p.RoundRect(r, r.H/2, mix(backgroundUnder(t, e), t.Accent, .2))
 		p.RoundRect(Rect{r.X, r.Y, r.W * float32(e.value), r.H}, r.H/2, primary)
 	case kSelect:
-		if e.floatingLabel == "" || caption != nil {
+		if e.parent == nil || e.parent.style.tone != groupSurface {
 			p.frame(r, s.radius, border, fieldSurface(t, e))
 		}
 		str, selected := e.selectLabel(e.selected)
@@ -1342,41 +1342,26 @@ func switchTrack(r Rect) Rect {
 	return Rect{r.X, r.Y + r.H/2 - 9, switchTrackWidth, 18}
 }
 
-func (v *view) paintFocus(p *Painter, e *Element, r, title Rect) {
-	group := e.style.tone == groupSurface && v.focused != nil && v.focused.parent == e
-	if (v.focused == e || group) && v.focusVisible {
-		t := v.theme
-		radius := e.style.radius
-		if e.kind == kSwitch {
-			r = switchTrack(r)
-			radius = r.H / 2
-		}
-		if e.otpLength > 0 || e.parent != nil && (e.parent.style.tone == commandSurface || e.parent.style.tone == groupSurface) {
-			return
-		}
-		ring := Rect{r.X - 3, r.Y - 3, r.W + 6, r.H + 6}
-		ink := RGBA(t.Ring.R, t.Ring.G, t.Ring.B, 128)
-		if title.W > 0 {
-			// Leave the original parent surface visible in the notch above the frame.
-			gap := (Rect{title.X - 4, r.Y - 3, title.W + 8, 3}).pixels(v.scale).Intersect(p.clip)
-			if !gap.Empty() {
-				clip := p.clip
-				for _, part := range [...]image.Rectangle{
-					image.Rect(clip.Min.X, clip.Min.Y, gap.Min.X, clip.Max.Y),
-					image.Rect(gap.Max.X, clip.Min.Y, clip.Max.X, clip.Max.Y),
-					image.Rect(gap.Min.X, gap.Max.Y, gap.Max.X, clip.Max.Y),
-				} {
-					p.clip = part
-					if !part.Empty() {
-						p.RoundRect(ring, radius+3, ink)
-					}
-				}
-				p.clip = clip
-				return
-			}
-		}
-		p.RoundRect(ring, radius+3, ink)
+func (v *view) paintFocus(p *Painter, e *Element, r Rect) {
+	// Fields indicate focus on their existing outline, including floating labels.
+	if v.focused != e || !v.focusVisible || e.isField() {
+		return
 	}
+	if e.parent != nil && e.parent.style.tone == commandSurface {
+		return
+	}
+	radius := e.style.radius
+	if e.kind == kSwitch {
+		r = switchTrack(r)
+		radius = r.H / 2
+	}
+	ink := RGBA(v.theme.Ring.R, v.theme.Ring.G, v.theme.Ring.B, 128)
+	if e.parent != nil && e.parent.style.tone == groupSurface {
+		// Highlight the focused addon inside the field, not the entire group.
+		p.RoundRect(r, radius, ink)
+		return
+	}
+	p.RoundRect(Rect{r.X - 3, r.Y - 3, r.W + 6, r.H + 6}, radius+3, ink)
 }
 
 func (v *view) paintRows(p *Painter, e *Element, fg Color) {

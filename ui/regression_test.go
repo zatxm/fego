@@ -106,6 +106,76 @@ func TestLongPopupMouseSelectsPaintedItem(t *testing.T) {
 	}
 }
 
+func TestFieldFocusStaysOnOneOutline(t *testing.T) {
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		for _, theme := range []Theme{Light, Dark} {
+			password := TextInput("").Password(true)
+			group := InputGroup(password, nil, Button("Show", func() {})).FloatingLabel("Password")
+			for _, field := range []*Element{TextInput(""), TextArea(""), CodeEditor(""), Select([]string{"One"}, 0), group, InputGroup(TextInput(""), Text("Search"), nil)} {
+				h := newScrollScreen(View(Column(field.Height(52)).Padding(12)).Theme(theme), scale, true)
+				r := field.rect
+				if field == group {
+					r = floatingFrame(r)
+				}
+				b := r.pixels(scale)
+				x, y := b.Min.X, (b.Min.Y+b.Max.Y)/2
+				idle := h.img.RGBAAt(x, y)
+				h.Send(fego.Event{Kind: fego.PointerMove, X: float32(x + 16), Y: float32(y)})
+				if h.img.RGBAAt(x, y) != idle {
+					t.Fatal("hover alone must not apply the focus outline")
+				}
+				h.Key("Tab", false, false)
+				if h.img.RGBAAt(x, y) != theme.Ring || h.img.RGBAAt(x-2, y) != theme.Background {
+					t.Fatalf("expected a single focused outline for %v at scale %v", field.kind, scale)
+				}
+				if field.kind != kSelect {
+					clickElement(h.Tester, field)
+					if h.img.RGBAAt(x, y) != theme.Ring {
+						t.Fatal("pointer and Tab focus should match")
+					}
+					before := h.Snapshot()
+					h.Key("a", false, false)
+					h.Type("a")
+					for i := x - 4; i <= x+2; i++ {
+						if before.RGBAAt(i, y) != h.img.RGBAAt(i, y) {
+							t.Fatalf("typing changed the outline for %v at scale %v", field.kind, scale)
+						}
+					}
+				}
+				h.Click(2, 2)
+				if h.img.RGBAAt(x, y) != idle || h.img.RGBAAt(x-2, y) != theme.Background {
+					t.Fatalf("field %v kept its focus outline on blur at scale %v", field.kind, scale)
+				}
+				checkScrollPixels(t, h)
+				h.Close()
+			}
+		}
+	}
+}
+
+func TestInputGroupMovesHighlightToAddon(t *testing.T) {
+	input := TextInput("").Password(true)
+	eye := Button("", func() {}).Size(32, 32).Radius(16)
+	group := InputGroup(input, nil, eye).Border(Light.Raised).Background(Light.Raised).Radius(12).Padding(4)
+	h := NewTester(Column(group).Padding(10), 340, 80)
+	defer h.Close()
+	before := h.Snapshot()
+	clickElement(h, input)
+	x, y := h.Width/2, int(group.rect.Y)
+	if before.RGBAAt(x, y) != Light.Raised || h.img.RGBAAt(x, y) != Light.Ring {
+		t.Fatal("clicking the password field did not highlight its outline")
+	}
+	h.Key("Tab", false, false)
+	b := eye.rect.pixels(1)
+	if h.Document.live.focused != eye || h.img.RGBAAt(x, y) != Light.Raised || h.img.RGBAAt(b.Min.X+16, b.Min.Y+16) == Light.Raised {
+		t.Fatal("keyboard focus should move from the password outline to the button")
+	}
+	h.Click(2, 2)
+	if !bytes.Equal(before.Pix, h.img.Pix) {
+		t.Fatal("the group did not return to its original appearance on blur")
+	}
+}
+
 func TestInputScrollAndEmptyWordNavigation(t *testing.T) {
 	input := TextInput("").Width(130)
 	view := NewTester(Column(input), 250, 100)
