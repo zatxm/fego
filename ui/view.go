@@ -145,6 +145,7 @@ type view struct {
 	scale                   float32
 	dirty                   []image.Rectangle
 	needsLayout             bool
+	dialogOnly              bool
 	reflowed                bool
 	hover, pressed, focused *Element
 	textSelect              *textSelection
@@ -253,16 +254,14 @@ func (v *view) invalidate(e *Element, layout bool) {
 func (v *view) repaint(e *Element, layout bool) {
 	v.scrolling = nil
 	if layout {
-		if c := v.popover.content; c != nil {
-			for parent := e; parent != nil; parent = parent.parent {
-				if parent == c {
-					v.popover.layout = true
-					v.host.Invalidate()
-					return
-				}
-			}
+		if c := v.popover.content; c != nil && within(e, c) {
+			v.popover.layout = true
+			v.host.Invalidate()
+			return
 		}
 		v.scrollCheck = nil
+		// A pending window layout always takes precedence over a dialog edit.
+		v.dialogOnly = (!v.needsLayout || v.dialogOnly) && v.dialog != nil && within(e, v.dialog)
 		v.needsLayout = true
 	} else if !v.size.Empty() {
 		if e.parent != nil && e.parent.style.tone == groupSurface {
@@ -309,6 +308,7 @@ func (v *view) frame(force bool) {
 			v.img = image.NewRGBA(v.size)
 		}
 		v.scale = scale
+		v.dialogOnly = false
 		v.needsLayout = true
 	}
 	if v.needsLayout {
@@ -318,10 +318,16 @@ func (v *view) frame(force bool) {
 		v.scrolling = nil
 		r := Rect{W: float32(w) / scale, H: float32(h) / scale}
 		v.reflowed = false
-		v.layout(v.root, r, r)
-		if v.reflowed {
-			v.beginMeasurePass()
+		local := v.dialogOnly && v.dialog != nil && v.popup == nil && !v.tip.shown && !force
+		v.dialogOnly = false
+		if local {
+			v.damage(v.dialog.rect.pixels(scale).Inset(-v.dialog.paintPadding(scale)))
+		} else {
 			v.layout(v.root, r, r)
+			if v.reflowed {
+				v.beginMeasurePass()
+				v.layout(v.root, r, r)
+			}
 		}
 		if v.dialog != nil {
 			dw, dh := v.measure(v.dialog)
@@ -350,7 +356,11 @@ func (v *view) frame(force bool) {
 			v.layoutTextSelection()
 		}
 		v.inLayout = false
-		v.dirty = append(v.dirty[:0], v.size)
+		if local {
+			v.damage(v.dialog.rect.pixels(scale).Inset(-v.dialog.paintPadding(scale)))
+		} else {
+			v.dirty = append(v.dirty[:0], v.size)
+		}
 		v.needsLayout = false
 		v.cursorDirty = true
 	} else if v.popover.layout {
@@ -616,7 +626,11 @@ func (v *view) paintRegion(dst *image.RGBA, d image.Rectangle) {
 	if !d.In(v.dialogOpaqueInterior()) {
 		p.fillPixels(d, v.theme.Background)
 		v.paint(p, v.root, false)
-		p.fillPixels(d, RGBA(0, 0, 0, v.dialogShade))
+		if shade := v.theme.DialogBackdrop; shade.A == 0 {
+			p.fillPixels(d, RGBA(0, 0, 0, v.dialogShade))
+		} else if v.dialog != nil {
+			p.fillPixels(d, shade)
+		}
 	}
 	if v.dialog != nil {
 		v.paint(p, v.dialog, false)
@@ -728,6 +742,10 @@ func (v *view) fadeDialogShade(target uint8) {
 	if v.dialogFade != nil {
 		v.dialogFade()
 		v.dialogFade = nil
+	}
+	if v.theme.DialogBackdrop.A != 0 {
+		v.dialogShade = target
+		return
 	}
 	apply := func(shade uint8) {
 		v.dialogShade = shade

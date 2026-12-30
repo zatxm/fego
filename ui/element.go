@@ -25,6 +25,8 @@ type Theme struct {
 	InputBorder, Ring, Sidebar                                                   Color
 	Chart                                                                        [5]Color
 	FontSize                                                                     float32
+	// DialogBackdrop paints a fixed scrim together with the panel. Zero keeps the default fade.
+	DialogBackdrop Color
 }
 
 var Light = Theme{

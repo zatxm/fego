@@ -1239,6 +1239,30 @@ func TestChartAndPieHoverDamageMatchesFullRepaint(t *testing.T) {
 	}
 }
 
+func TestDialogRelayoutDamage(t *testing.T) {
+	for _, scale := range []float32{1, 1.25, 2} {
+		background := Text("Background")
+		h := newScrollScreen(View(Column(background).Fill()), scale, true)
+		extra := Box().Height(45)
+		h.Document.ShowDialog(Dialog("Title", Column(Text("Body"), extra)).Width(180))
+		h.Step()
+		for _, hide := range []bool{true, false} {
+			h.uploaded = 0
+			extra.Hidden(hide)
+			h.Step()
+			if h.uploaded == 0 || h.uploaded >= h.Width*h.Height {
+				t.Fatalf("dialog edit repainted %d pixels at scale %v", h.uploaded, scale)
+			}
+			checkScrollPixels(t, h)
+		}
+		background.SetText("Updated while the dialog was open")
+		extra.Hidden(true)
+		h.Step()
+		checkScrollPixels(t, h)
+		h.Close()
+	}
+}
+
 func TestDialogOpaqueFadeMatchesFullRepaint(t *testing.T) {
 	for _, scale := range []float32{1, 1.25, 2} {
 		h := newScrollScreen(View(Column(Text("Background")).Fill()), scale, true)

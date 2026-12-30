@@ -205,6 +205,25 @@ func TestSwitchPalette(t *testing.T) {
 	}
 }
 
+func TestFixedDialogBackdrop(t *testing.T) {
+	theme := Light
+	theme.DialogBackdrop = RGBA(15, 45, 75, 85)
+	doc := View(Box().Fill()).Theme(theme)
+	h := &delayedHost{Tester: &Tester{Document: doc, Width: 320, Height: 200, Scale: 1}}
+	doc.Mount(h).(*view).frame(false)
+	defer h.Close()
+	for _, title := range []string{"First", "Next"} {
+		doc.ShowDialog(Dialog(title, Text("Body")).Width(200))
+		if got := h.Snapshot().RGBAAt(10, 100); got != RGB(175, 185, 195) || h.pending != nil {
+			t.Fatalf("%s backdrop = %v, animation pending = %v", title, got, h.pending != nil)
+		}
+	}
+	doc.CloseDialog()
+	if h.Snapshot().RGBAAt(10, 100) != theme.Background || h.pending != nil {
+		t.Fatal("backdrop outlived the panel")
+	}
+}
+
 func TestDialogShadeFadesAndSurvivesReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		trigger := Button("Open", nil)
